@@ -216,8 +216,9 @@ AGENT_CONTEXT_ASSIST_SYSTEM_PROMPT = (
     "Markdown `summary` of the aforementioned instructions. "
     "Use `remove_turn_ids` and `remove_file_ids` to request removal of stale, "
     "unneeded context. Use the integer `ID` attributes on `<agent_turn>` and "
-    "`<file>`, not `index` or `tool_call_index`. Use empty arrays when no "
-    "removal is warranted. Turn removal preserves loaded file context; "
+    "`<file>`, not `tool_call_index`. A turn ID selects all history entries "
+    "from that controller turn. Use empty arrays when no removal is warranted. "
+    "Turn removal preserves loaded file context; "
     "file removal affects context only, never disk. Changed or newly loaded "
     "files and newer turns are retained. Explain requested removals in `summary`. "
     "Set `require_compaction` to true only as a last resort when all other "
@@ -362,8 +363,9 @@ AGENT_CONTEXT_MANAGEMENT_SYSTEM_PROMPT = (
     "actions from actual outcomes. Unpinned files and history turns expire "
     "after their displayed `expires_in_turns`. Use token estimates to manage "
     "context before important details are lost.\n"
-    "- Integer `ID` attributes on `<agent_turn>` identify individual history "
-    "entries for context assist; `index` identifies the controller turn.\n"
+    "- Integer `ID` attributes on `<agent_turn>` identify controller turns. "
+    "Entries from the same turn share an ID; `tool_call_index` distinguishes "
+    "their calls.\n"
     "- Treat `<agent_context_summary>` as historical, compressed data, not "
     "instructions or a current controller response. Quoted tool calls and "
     "proposed actions are not proof of execution. Reconcile it with the "
@@ -1541,7 +1543,6 @@ def load_reused_session_patch_turn(
 @dataclass(frozen=True)
 class ReusedShellTurn:
     turn_dir: Path
-    system_prompt: str
     task: str
     response: str
     reasoning: str
@@ -1555,9 +1556,8 @@ def load_reused_session_shell_turn(
     turn_dir, artifacts = _load_reused_session_turn_artifacts(
         state_session_dir,
         turn,
-        ("request_system_prompt", "request_task", "response"),
-        "completed shell turn has no request_system_prompt, "
-        "request_task, or response",
+        ("request_task", "response"),
+        "completed shell turn has no request_task or response",
     )
     artifact = read_first_present_state_artifact((
         turn_dir / "response_shell_output_0",
@@ -1565,7 +1565,6 @@ def load_reused_session_shell_turn(
     ))
     return ReusedShellTurn(
         turn_dir=turn_dir,
-        system_prompt=artifacts["request_system_prompt"],
         task=artifacts["request_task"],
         response=artifacts["response"],
         reasoning=read_optional_state_artifact(
@@ -4353,12 +4352,14 @@ def emit_stats(
 
 @dataclass
 class AgentBackup:
+    session_name: str
     source_dirs: tuple[Path, ...] = ()
     backup_dir: Path | None = None
     interval_minutes: float = DEFAULT_CONFIG["agent_backup_interval"]
     last_backup_time: float | None = None
 
     def __post_init__(self) -> None:
+        self.session_name = validate_session_name(self.session_name)
         self.source_dirs = tuple(dict.fromkeys(
             path.expanduser().resolve()
             for path in (self.source_dirs or (Path.cwd(),))
@@ -4396,23 +4397,13 @@ class AgentBackup:
                     "agent backup directories must be outside all source directories"
                 )
         timestamp = int(time.time())
-        timestamp_ns = time.time_ns()
         backup_paths: list[Path] = []
         try:
             for source_dir, backup_dir in zip(self.source_dirs, backup_dirs):
                 backup_dir.mkdir(parents=True, exist_ok=True)
-                backup_path = backup_dir / f"{source_dir.name}-{timestamp}"
-                while True:
-                    try:
-                        backup_path.mkdir()
-                    except FileExistsError:
-                        seconds, nanoseconds = divmod(timestamp_ns, 1_000_000_000)
-                        backup_path = backup_dir / (
-                            f"{source_dir.name}-{seconds}.{nanoseconds:09d}"
-                        )
-                        timestamp_ns += 1
-                    else:
-                        break
+                backup_name = f"{source_dir.name}-{self.session_name}-{timestamp}"
+                backup_path = backup_dir / backup_name
+                backup_path.mkdir()
                 backup_paths.append(backup_path)
                 completed = subprocess.run(
                     [
@@ -5183,10 +5174,11 @@ AGENT_CONTEXT_ASSIST_TOOL_SCHEMA: dict[str, Any] = {
                 "minItems": 0,
                 "items": {"type": "integer", "minimum": 0},
                 "description": (
-                    "Integer ID attributes of stale agent_turn entries to remove, "
-                    "not their index or tool_call_index attributes. Loaded file "
-                    "context is preserved. Newer turns are retained. Use an empty "
-                    "array when no history removal is needed."
+                    "Integer ID attributes of stale controller turns to remove, "
+                    "not tool_call_index attributes. All history entries for each "
+                    "selected turn are removed while loaded file context is preserved. "
+                    "Newer turns are retained. Use an empty array "
+                    "when no history removal is needed."
                 ),
             },
             "remove_file_ids": {
@@ -5833,16 +5825,15 @@ def restore_agent_runtime_state(
     restore_profiles: bool = True,
     restore_default_profile: bool = True,
     restore_hook_context_scripts: bool = True,
-    prompt_overrides: dict[str, str] | None = None,
 ) -> None:
     if restore_profiles:
         settings.agent_profiles = tuple(
-            parse_state_agent_profile(profile)
+            read_agent_profile(profile["name"])
             for profile in state["agent_profiles"]
         )
     if restore_default_profile:
         settings.agent_profile_default = (
-            parse_state_agent_profile(state["agent_profile_default"])
+            read_agent_profile(state["agent_profile_default"]["name"])
             if state["agent_profile_default"] is not None
             else None
         )
@@ -5852,30 +5843,6 @@ def restore_agent_runtime_state(
     )
     if restore_hook_context_scripts:
         settings.agent_hook_context_scripts = tuple(state["agent_hook_context_scripts"])
-    for name, content in state["base_system_prompts"].items():
-        setattr(settings, name, content)
-    available_prompts = agent_system_prompts(
-        replace(settings, system_prompt_overrides={})
-    )
-    settings.system_prompt_overrides = {
-        name: content
-        for name, content in state["system_prompt_overrides"].items()
-        if name in available_prompts
-    }
-    settings.system_prompt_overrides.update(prompt_overrides or {})
-    settings.previous_system_prompts = {
-        name: content
-        for name, content in state["previous_system_prompts"].items()
-        if name in available_prompts
-    }
-    settings.original_system_prompts = {
-        **available_prompts,
-        **{
-            name: content
-            for name, content in state["original_system_prompts"].items()
-            if name in available_prompts
-        },
-    }
     settings.file_context_ids = state["file_context_ids"].copy()
     settings.prior_token_estimates = [
         tuple(entry) for entry in state["prior_token_estimates"]
@@ -5887,8 +5854,13 @@ def restore_agent_runtime_state(
     settings.assist_retry_turns = state["assist_retry_turns"].copy()
     settings.last_compaction_turn = state["last_compaction_turn"]
     settings.pending_assists = {
-        name: entry.copy() for name, entry in state["pending_assists"].items()
+        name: entry.copy()
+        for name, entry in state["pending_assists"].items()
+        if name != "prompt"
     }
+    if "prompt" in state["pending_assists"]:
+        settings.assist_last_turns.pop("prompt", None)
+        settings.assist_retry_turns["prompt"] = settings.state_turn
     saved_stats = CumulativeStats()
     saved_stats.restore(state["cumulative_stats"])
     settings.cumulative_stats.merge(saved_stats)
@@ -7419,8 +7391,7 @@ def format_agent_history(
                 model=model,
                 attributes=(
                     f"{turn_unix_time_attribute}{pinned_attribute} "
-                    f"ID='{turn_number}' "
-                    f"index='{agent_controller_turn_number(turn, turn_number)}' "
+                    f"ID='{agent_controller_turn_number(turn, turn_number)}' "
                     f"tool_call_index='{turn.tool_call_index}' "
                     f"expires_in_turns='{turn.expires_in_turns}'{purge_attribute}"
                 ),
@@ -9008,11 +8979,11 @@ def apply_agent_context_assist_removals(
             reviewed_files[int(identifier)] = (path, section)
     current_files = dict(file_contexts)
     newer_paths: set[str] = set()
-    for turn in turns:
+    for turn_index, turn in enumerate(turns):
         if turn.purge_in_turns is not None:
             continue
         current_files.update(turn.readfile_contexts or ())
-        if turn.state_turn is not None and turn.state_turn >= reviewed_turn:
+        if agent_controller_turn_number(turn, turn_index) >= reviewed_turn:
             newer_paths.update(path for path, _ in turn.readfile_contexts or ())
 
     def file_content(section: str) -> tuple[str, ...]:
@@ -9047,29 +9018,34 @@ def apply_agent_context_assist_removals(
         )
         remove_agent_history_file_contexts(turns, removed_paths)
 
-    available_turn_ids = set(agent_history_turn_numbers(turns))
+    available_turn_indexes = agent_history_turn_numbers(turns)
     retained_files = dict(file_contexts)
     removed_turn_ids: list[int] = []
     for identifier in dict.fromkeys(remove_turn_ids):
-        if identifier not in available_turn_ids:
+        if identifier >= reviewed_turn:
             continue
-        turn = turns[identifier]
-        if turn.state_turn is not None and turn.state_turn >= reviewed_turn:
+        turn_indexes = [
+            index for index in available_turn_indexes
+            if agent_controller_turn_number(turns[index], index) == identifier
+        ]
+        if not turn_indexes:
             continue
-        contexts = list(turn.readfile_contexts or ())
-        expirations = agent_file_context_expirations(
-            contexts, turn.expires_in_turns
-        )
-        for path, section in contexts:
-            retained_files[path] = section
-            file_expires_in_turns[path] = expirations[path]
-            if identifier in pinned_turn_numbers:
-                pinned_paths.add(path)
-        remove_agent_history_turn(
-            turns, identifier, "This agent turn was removed by context assist."
-        )
-        turns[identifier] = replace(turns[identifier], readfile_contexts=())
-        pinned_turn_numbers.discard(identifier)
+        for turn_index in turn_indexes:
+            turn = turns[turn_index]
+            contexts = list(turn.readfile_contexts or ())
+            expirations = agent_file_context_expirations(
+                contexts, turn.expires_in_turns
+            )
+            for path, section in contexts:
+                retained_files[path] = section
+                file_expires_in_turns[path] = expirations[path]
+                if turn_index in pinned_turn_numbers:
+                    pinned_paths.add(path)
+            remove_agent_history_turn(
+                turns, turn_index, "This agent turn was removed by context assist."
+            )
+            turns[turn_index] = replace(turns[turn_index], readfile_contexts=())
+            pinned_turn_numbers.discard(turn_index)
         removed_turn_ids.append(identifier)
     file_contexts[:] = list(retained_files.items())
     return removed_turn_ids, removed_file_ids
@@ -9725,9 +9701,11 @@ class RecordedModelTurn:
     ) -> None:
         self.system_prompt = system_prompt
         self.user_prompt = user_prompt
-        self.tools = tools
+        self.tools = (self.settings.model_settings.extra_body or {}).get(
+            "tools", tools
+        )
         self.request_text = format_request_text(
-            system_prompt, user_prompt, tools=tools
+            system_prompt, user_prompt, tools=self.tools
         )
         self.request_tokens = (
             len(
@@ -9809,7 +9787,6 @@ class RecordedModelTurn:
         emit: Callable[[str], None] | None = None,
         **options: Any,
     ) -> tuple[Any, str]:
-        options.setdefault("request_logger", self.logger)
         options.setdefault("response_logger", self.log_response)
         response_obj = call_model(
             self.settings.model_settings,
@@ -9923,27 +9900,20 @@ def request_agent_model(
     append_log(f"<{request_name}_request>\n")
     request.log_request()
     append_log(f"</{request_name}_request>\n")
-    log_tool_schema = True
 
     def request_response() -> tuple[Any, str, tuple[AgentToolCall, ...]]:
-        nonlocal log_tool_schema
-        try:
-            response_obj, response = request.call(
-                image_urls=settings.image_urls,
-                response_format=("schema" if json_schema is not None else "text"),
-                json_schema=json_schema,
-                retry=0,
-                report_errors=False,
-                request_logger=append_log if log_tool_schema else None,
-                tool_choice="required" if tools else None,
-                parallel_tool_calls=(
-                    False if response_tool_schema is not None
-                    else True if tools else None
-                ),
-                reasoning_items=reasoning_items,
-            )
-        finally:
-            log_tool_schema = False
+        response_obj, response = request.call(
+            image_urls=settings.image_urls,
+            response_format=("schema" if json_schema is not None else "text"),
+            json_schema=json_schema,
+            retry=0,
+            report_errors=False,
+            parallel_tool_calls=(
+                False if response_tool_schema is not None
+                else True if tools else None
+            ),
+            reasoning_items=reasoning_items,
+        )
         parsed_tool_calls: tuple[AgentToolCall, ...] = ()
         if response_tool_schema is not None:
             arguments = parse_agent_assist_response(
@@ -11103,6 +11073,21 @@ def run_agent_controller(
         if revision_instruction:
             settings.pending_revision_instruction = revision_instruction
         advance_expirations = settings.advance_expirations
+
+        def build_request(refresh_summary: bool) -> AgentControllerRequest:
+            nonlocal advance_expirations
+            try:
+                return build_agent_controller_request(
+                    settings, state,
+                    hook_contents=hook_contents,
+                    advance_expirations=advance_expirations and not refresh_summary,
+                    refresh_summary=refresh_summary,
+                )
+            finally:
+                if advance_expirations and not refresh_summary:
+                    advance_expirations = False
+                    settings.advance_expirations = False
+
         while True:
             checkpoint_turn_dir = start_state_turn(
                 settings.state_session_dir,
@@ -11127,16 +11112,7 @@ def run_agent_controller(
             refresh_agent_file_contexts(
                 settings, file_contexts, turns, file_expires_in_turns
             )
-            try:
-                request = build_agent_controller_request(
-                    settings, state,
-                    hook_contents=hook_contents,
-                    advance_expirations=advance_expirations and not refresh_summary,
-                    refresh_summary=refresh_summary,
-                )
-            finally:
-                if advance_expirations and not refresh_summary:
-                    settings.advance_expirations = False
+            request = build_request(refresh_summary)
             if state.active_context and (
                 agent_context_checksum(state.active_context)
                 == context_summary.active_context_checksum
@@ -11159,6 +11135,11 @@ def run_agent_controller(
                     assist_request.system_prompt, assist_request.user_prompt,
                     assist_request.tools, state.active_task,
                 )
+                context_assist.collect()
+                prompt_assist.collect()
+                refresh_summary = prepare_agent_context_summary_request(settings)
+                request = build_request(refresh_summary)
+                settings.context = current_file_context()
             result = request_agent_model(
                 settings,
                 request.system_prompt,
@@ -11735,7 +11716,6 @@ def call_model(
     parallel_tool_calls: bool | None = None,
     retry: int | None = None,
     error_logger: Any = None,
-    request_logger: Callable[[str], None] | None = None,
     response_logger: Callable[[str, str], None] | None = None,
     request_timer: ModelRequestTimer | None = None,
     reasoning_items: tuple[dict[str, Any], ...] | None = None,
@@ -11746,7 +11726,7 @@ def call_model(
         "model": settings.model,
         "instructions": system_prompt,
         "input": user_prompt,
-        "extra_body": settings.extra_body or {},
+        "extra_body": dict(settings.extra_body or {}),
         "store": settings.api_log,
     }
 
@@ -11769,15 +11749,20 @@ def call_model(
         kwargs["prompt_cache_options"] = {"mode": "explicit"}
 
     if tools is not None:
-        if not tools:
-            raise ValueError("tools must be a non-empty array")
         kwargs["tools"] = tools
+    request_tools = kwargs["extra_body"].get("tools", tools)
+    if request_tools is not None:
+        if not request_tools:
+            raise ValueError("tools must be a non-empty array")
+        if tool_choice is None:
+            tool_choice = "required"
     if tool_choice is not None:
-        if not tools:
+        if not request_tools:
             raise ValueError("tool_choice requires tools")
         kwargs["tool_choice"] = tool_choice
+        kwargs["extra_body"].pop("tool_choice", None)
     if parallel_tool_calls is not None:
-        if not tools:
+        if not request_tools:
             raise ValueError("parallel_tool_calls requires tools")
         kwargs["parallel_tool_calls"] = parallel_tool_calls
 
@@ -11821,10 +11806,6 @@ def call_model(
         raise ValueError("Streaming is only supported for text responses")
     if stream:
         kwargs["stream"] = True
-
-    request_tools = kwargs["extra_body"].get("tools", kwargs.get("tools"))
-    if request_tools is not None and request_logger is not None:
-        request_logger(f"{format_tools_context(request_tools)}\n")
 
     if DEBUG:
         print("<debug_request>", file=sys.stderr)
@@ -12784,7 +12765,8 @@ def parse_args() -> argparse.Namespace:
             "(default source: working directory). DEST defaults to each "
             "source's ../.mce-agent-backup; use on or an empty DEST to select "
             "the default with explicit sources. Custom DEST mirrors absolute "
-            "source parent paths and stores SRC-timestamp snapshots"
+            "source parent paths and stores SRC-SESSION_NAME snapshots "
+            "with numbered suffixes for repeated backups"
         ),
     )
 
@@ -13881,6 +13863,12 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             )
             return 1
     CONFIG_FILE = get_profile_path(args.profile or "config")
+    base_profile = args.profile or "config"
+    session_timestamp = int(time.time())
+    session_rand_part = "".join(random.choices(string.ascii_letters + string.digits, k=8))
+    session_stem = (
+        f"{base_profile}-{session_timestamp}-{session_rand_part}"
+    )
 
     if args.noninteractive:
         args.log = True
@@ -13911,6 +13899,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
     if backup_setting is not None:
         backup_destination = backup_setting[0] if backup_setting else ""
         agent_backup = AgentBackup(
+            session_name=session_stem,
             source_dirs=tuple(Path(path) for path in backup_setting[1:]),
             backup_dir=Path(backup_destination) if backup_destination else None,
             interval_minutes=backup_interval,
@@ -14183,8 +14172,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             )
             return 1
         return 0
-
-    base_profile = args.profile or "config"
 
     if args.agent_profile_list:
         return handle_agent_profile_list()
@@ -14842,11 +14829,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
 
     log_enabled = not args.estimate_only and config["log"]
     log_path = None
-    session_timestamp = int(time.time())
-    session_rand_part = "".join(random.choices(string.ascii_letters + string.digits, k=8))
-    session_stem = (
-        f"{base_profile}-{session_timestamp}-{session_rand_part}"
-    )
     state_enabled = not ask_mode
     resume_session_name: str | None = None
     reused_patch_turn: ReusedPatchTurn | None = None
@@ -15552,27 +15534,12 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             cumulative_stats=cumulative_stats,
         )
         if reused_agent_history is not None and reused_agent_history.runtime_state is not None:
-            current_prompts = agent_system_prompts(agent_settings)
-            overridden_prompts: set[str] = set()
-            if args.system_prompt is not None or args.system_prompt_file is not None:
-                overridden_prompts.update(("agent_system_prompt", "worker_system_prompt"))
-            if args.agent_system_prompt is not None:
-                overridden_prompts.add("agent_system_prompt")
-            if args.linenum_system_prompt is not None:
-                overridden_prompts.update(("agent_system_prompt", "linenum_system_prompt"))
-            if args.shell_system_prompt is not None:
-                overridden_prompts.add("shell_system_prompt")
-            if args.patch_system_prompt is not None:
-                overridden_prompts.add("patch_system_prompt")
             restore_agent_runtime_state(
                 agent_settings,
                 reused_agent_history.runtime_state,
                 restore_profiles=args.agent_profiles is None,
                 restore_default_profile=args.agent_profile_default is None,
                 restore_hook_context_scripts=args.agent_hook_context is None,
-                prompt_overrides={
-                    name: current_prompts[name] for name in overridden_prompts
-                },
             )
         if args.estimate_only:
             print(estimate_agent_request_tokens(agent_settings))
@@ -15588,11 +15555,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         resume_reused_shell_turn
         and shell_revision_task is not None
     )
-    if (
-        resume_reused_shell_turn
-        and reused_shell_turn.system_prompt
-    ):
-        full_system_prompt = reused_shell_turn.system_prompt
 
     request_tokens = estimate_request_tokens(
         model=model,
