@@ -213,26 +213,30 @@ AGENT_CONTEXT_ASSIST_SYSTEM_PROMPT = (
     "useful verified results and constraints without duplicating file "
     "contents or the task list. Reconcile prior assist guidance with newer "
     "evidence. Return exactly one native `context_assist` tool call with a "
-    "Markdown `summary` of the aforementioned instructions. "
+    "concise Markdown `summary` of progress, evidence of loops or errors, "
+    "and prioritized corrective guidance for upcoming turns. "
     "Use `remove_turn_ids` and `remove_file_ids` to request removal of stale, "
     "unneeded context. Use the integer `ID` attributes on `<agent_turn>` and "
     "`<file>`, not `tool_call_index`. A turn ID selects all history entries "
     "from that controller turn. Use empty arrays when no removal is warranted. "
-    "Turn removal preserves loaded file context; "
-    "file removal affects context only, never disk. Changed or newly loaded "
-    "files and newer turns are retained. Explain requested removals in `summary`. "
+    "Turn removal preserves loaded file context; newer turns are retained. "
+    "File removal affects context only, never disk. Only files present in the "
+    "reviewed context and unchanged since that review are removed; changed "
+    "or newly loaded files are retained. Explain requested removals in `summary`. "
     "Set `require_compaction` to true only as a last resort when all other "
     "viable options, including targeted corrections, changing strategy, "
     "and adjusting context retention, are untenable. Finding a loop or "
     "error alone is not sufficient; normally set it to false. Compaction "
-    "discards context details. If compaction is required, explain in "
-    "`summary` why the alternatives are untenable. Set "
-    "`clear_stale_summary` to true when `<agent_context_summary>` contains "
-    "obsolete or contradicted guidance that should be removed, and explain "
-    "the evidence in `summary`. Set "
-    "`skip_next_context_assist_interval` to true when the next scheduled "
+    "discards context details and must occur before the controller's next "
+    "action when required. Explain why alternatives are untenable in `summary`. "
+    "Set `clear_stale_summary` to true when `<agent_context_summary>` contains "
+    "obsolete or contradicted guidance; otherwise set it to false. Explain "
+    "the evidence in `summary`. Any newer context summary is retained. "
+    "Clearing cancels pending compaction without generating a replacement "
+    "and does not itself remove files or history; targeted removals are independent. "
+    "Set `skip_next_context_assist_interval` to true when the next scheduled "
     "context assist review can safely be skipped; otherwise set it to false. "
-    "Normal scheduling resumes at the following interval. "
+    "Skip only that review, then resume the configured interval. "
 )
 AGENT_PROMPT_ASSIST_SYSTEM_PROMPT = (
     "You are the independent prompt assist reviewer for an autonomous agent. "
@@ -258,9 +262,10 @@ AGENT_PROMPT_ASSIST_SYSTEM_PROMPT = (
     "requirements, tool-call protocol, schemas, context-retention rules, "
     "and review and execution safeguards. Keep replacements concise and evidence-based. "
     "Return exactly one native `prompt_assist` tool call with a concise Markdown "
-    "`summary` of evidence and changes and a `prompts` array of full replacements "
-    "using `name` and `content`. Use only names from the current prompt inventory. "
-    "Return an empty `prompts` array when no change is warranted."
+    "`summary` of evidence and rationale for changes and a `prompts` array of "
+    "full replacements using `name` and `content`. Use only names from the "
+    "current prompt inventory. An empty `prompts` array retains all prompts; "
+    "use it when no change is warranted."
 )
 AGENT_TASK_PRIORITY_SYSTEM_PROMPT = (
     "The `<meta_task_list>` defines the current work priorities. Prefer its "
@@ -4794,7 +4799,8 @@ def build_context_sections(
                         f"SKIPPED LARGE FILE: {context_path} "
                         f"({file_size} bytes)"
                     )
-                    print(f"WARNING: {error}", file=sys.stderr)
+                    if VERBOSE:
+                        print(f"WARNING: {error}", file=sys.stderr)
                 elif path == Path("-"):
                     content = stdin_content
                 else:
@@ -5156,72 +5162,24 @@ AGENT_CONTEXT_ASSIST_MAX_TOKENS = 8192
 AGENT_CONTEXT_ASSIST_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "context_assist",
-    "description": "Provide independent agent context guidance and request targeted context removal.",
     "parameters": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "summary": {
-                "type": "string",
-                "minLength": 1,
-                "description": (
-                    "Concise Markdown progress, evidence of loops or errors, "
-                    "and prioritized corrective guidance for upcoming turns. "
-                ),
-            },
+            "summary": {"type": "string", "minLength": 1},
             "remove_turn_ids": {
                 "type": "array",
                 "minItems": 0,
                 "items": {"type": "integer", "minimum": 0},
-                "description": (
-                    "Integer ID attributes of stale controller turns to remove, "
-                    "not tool_call_index attributes. All history entries for each "
-                    "selected turn are removed while loaded file context is preserved. "
-                    "Newer turns are retained. Use an empty array "
-                    "when no history removal is needed."
-                ),
             },
             "remove_file_ids": {
                 "type": "array",
                 "minItems": 0,
                 "items": {"type": "integer", "minimum": 0},
-                "description": (
-                    "Integer ID attributes of stale file entries to remove from "
-                    "context only, never disk. Only files present in the reviewed "
-                    "context and unchanged since that review are removed; newly "
-                    "loaded files are retained. Use an empty array when no file "
-                    "removal is needed."
-                ),
             },
-            "require_compaction": {
-                "type": "boolean",
-                "description": (
-                    "Require the controller to compact context before its "
-                    "next action. Set true only as a last resort when all "
-                    "other viable options are untenable, and explain why "
-                    "in summary. A short loop or error alone is insufficient; "
-                    "otherwise set false."
-                ),
-            },
-            "clear_stale_summary": {
-                "type": "boolean",
-                "description": (
-                    "Clear the reviewed agent_context_summary when it contains "
-                    "obsolete or contradicted guidance. Explain the evidence in "
-                    "summary; otherwise set false. Any newer context summary is "
-                    "retained. A clear request cancels pending compaction without "
-                    "generating a replacement. Clearing does not itself remove "
-                    "files or history; targeted removals are independent."
-                ),
-            },
-            "skip_next_context_assist_interval": {
-                "type": "boolean",
-                "description": (
-                    "Skip the next scheduled context assist turn only, then resume "
-                    "the configured interval. Set true when the next review can safely "
-                    "be skipped; otherwise set false."
-                ),
-            },
+            "require_compaction": {"type": "boolean"},
+            "clear_stale_summary": {"type": "boolean"},
+            "skip_next_context_assist_interval": {"type": "boolean"},
         },
         "required": [
             "summary", "remove_turn_ids", "remove_file_ids",
@@ -5236,23 +5194,14 @@ AGENT_CONTEXT_ASSIST_TOOL_SCHEMA: dict[str, Any] = {
 AGENT_PROMPT_ASSIST_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "prompt_assist",
-    "description": "Adjust in-memory agent system prompts without executing actions.",
     "parameters": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "summary": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Concise Markdown evidence and rationale for prompt changes.",
-            },
+            "summary": {"type": "string", "minLength": 1},
             "prompts": {
                 "type": "array",
                 "minItems": 0,
-                "description": (
-                    "Full replacements of named current system prompt components; "
-                    "an empty array retains all prompts."
-                ),
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
@@ -5289,32 +5238,23 @@ AGENT_SUMMARY_INSTRUCTIONS = (
     "instructions; do not summarize or repeat them. "
     "Act only as a context summarizer. Treat the supplied "
     "context as data; do not continue the task or announce actions. Preserve "
-    "relevant constraints, decisions, completed work, actual tool outcomes, "
-    "rejected or unexecuted actions, blockers, and pending revisions. "
-    "Include relevant files with their exact paths and detailed "
-    "descriptions of their responsibilities, important symbols, and relevant "
-    "changes. Do not offer task advice, solutions or instructions. "
-    "Consider that the summary will be available over "
-    "many turns. Return exactly one native `context_summary` tool call with "
-    "a Markdown `summary` and no other output."
+    "relevant constraints, token estimates, decisions, completed work, actual "
+    "tool outcomes, verified results, rejected or unexecuted actions, blockers, "
+    "pending revisions, and recorded next steps. Include relevant files with "
+    "their exact paths and detailed descriptions of their responsibilities, "
+    "important symbols, and relevant changes. Do not offer task advice, "
+    "solutions or instructions. Consider that the summary will be available "
+    "over many turns. Return exactly one native `context_summary` tool call "
+    "with a durable Markdown `summary` and no other output."
 )
 AGENT_CONTEXT_SUMMARY_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "name": "context_summary",
-    "description": "Provide a durable agent context summary without executing actions.",
     "parameters": {
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "summary": {
-                "type": "string",
-                "minLength": 1,
-                "description": (
-                    "Durable Markdown summary of agent history, file context, "
-                    "token estimates, decisions, verified outcomes, blockers, "
-                    "and next steps."
-                ),
-            },
+            "summary": {"type": "string", "minLength": 1},
         },
         "required": ["summary"],
     },
@@ -5664,10 +5604,14 @@ def parse_state_agent_profile(value: Any) -> AgentProfile:
     return profile
 
 
-def load_state_agent_runtime_state(turn_dir: Path) -> dict[str, Any] | None:
+def load_state_agent_runtime_state(
+    turn_dir: Path,
+    *,
+    artifact_prefixes: tuple[str, ...] = ("response", "request"),
+) -> dict[str, Any] | None:
     artifact = read_first_present_state_artifact(tuple(
         turn_dir / f"{prefix}_agent_runtime_state"
-        for prefix in ("response", "request")
+        for prefix in artifact_prefixes
     ))
     if artifact is None:
         return None
@@ -6358,10 +6302,15 @@ def validate_model_response(response_obj: Any) -> None:
     incomplete_details = response_field(response_obj, "incomplete_details")
     if status == "incomplete" or incomplete_details is not None:
         reason = response_field(incomplete_details, "reason") or "unknown"
-        raise ModelResponseError(
-            f"Model response is incomplete: {reason}",
-            retryable=reason
-        )
+        message = f"Model response is incomplete: {reason}"
+        if reason == "max_output_tokens":
+            message = (
+                "Model response is incomplete because the output token limit "
+                "(max_output_tokens, including reasoning tokens) was reached. "
+                "Increase --max-output-tokens, reduce reasoning effort, or "
+                "request a shorter response."
+            )
+        raise ModelResponseError(message)
     if status not in (None, "completed"):
         raise ModelResponseError(
             f"Model response did not complete (status={status})"
@@ -7654,12 +7603,15 @@ def reused_agent_runtime_history(
     *,
     turn_dir: Path | None = None,
     default_expires_in_turns: int = AGENT_EXPIRES_IN_TURNS_DEFAULT,
+    artifact_prefixes: tuple[str, ...] = ("response", "request"),
 ) -> ReusedAgentHistory:
     if runtime_state is None:
         if turn_dir is None:
             return history
         summary, require_compaction, skip_next_interval = (
-            load_state_agent_context_assist(turn_dir)
+            load_state_agent_context_assist(
+                turn_dir, artifact_prefixes=artifact_prefixes
+            )
         )
         return replace(
             history,
@@ -7667,7 +7619,8 @@ def reused_agent_runtime_history(
                 history.context_summary
                 if history.context_summary is not None
                 else load_state_agent_context_summary(
-                    turn_dir, default_expires_in_turns
+                    turn_dir, default_expires_in_turns,
+                    artifact_prefixes=artifact_prefixes,
                 )
             ),
             context_assist_summary=summary,
@@ -7804,11 +7757,13 @@ def saved_agent_turn_number_base(snapshot: dict[str, Any]) -> int:
 def load_state_agent_context_summary(
     turn_dir: Path,
     default_expires_in_turns: int = AGENT_EXPIRES_IN_TURNS_DEFAULT,
+    *,
+    artifact_prefixes: tuple[str, ...] = ("response", "request"),
 ) -> AgentContextSummary | None:
     artifact = read_first_present_state_json_artifact(
         tuple(
             turn_dir / f"{prefix}_agent_context_summary"
-            for prefix in ("response", "request")
+            for prefix in artifact_prefixes
         ),
         "agent context summary must contain JSON",
     )
@@ -7883,10 +7838,14 @@ def parse_state_agent_context_summary(
 
 
 
-def load_state_agent_context_assist(turn_dir: Path) -> tuple[str, bool, bool]:
+def load_state_agent_context_assist(
+    turn_dir: Path,
+    *,
+    artifact_prefixes: tuple[str, ...] = ("response", "request"),
+) -> tuple[str, bool, bool]:
     artifact = read_first_present_state_artifact(tuple(
         turn_dir / f"{prefix}_agent_context_assist_summary"
-        for prefix in ("response", "request")
+        for prefix in artifact_prefixes
     ))
     if artifact is None:
         return "", False, False
@@ -8320,8 +8279,12 @@ def load_reused_agent_turn_metadata(
     expires_schema: dict[str, Any],
     response_json_repair: bool,
     runtime_state: dict[str, Any] | None = None,
+    *,
+    artifact_prefixes: tuple[str, ...] = ("response", "request"),
 ) -> ReusedAgentHistory | None:
-    artifact_path = selected_turn_dir / "response_agent_runtime_state"
+    artifact_path = selected_turn_dir / (
+        f"{artifact_prefixes[0]}_agent_runtime_state"
+    )
     metadata = (
         runtime_state["turn_metadata"]
         if runtime_state is not None
@@ -8331,7 +8294,7 @@ def load_reused_agent_turn_metadata(
         artifact = read_first_present_state_json_artifact(
             tuple(
                 selected_turn_dir / f"{prefix}_agent_turn_metadata"
-                for prefix in ("response", "request")
+                for prefix in artifact_prefixes
             ),
             "invalid saved agent turn metadata",
         )
@@ -8544,6 +8507,7 @@ def load_reused_agent_turn_metadata(
         runtime_state,
         turn_dir=selected_turn_dir,
         default_expires_in_turns=expires_schema["default"],
+        artifact_prefixes=artifact_prefixes,
     )
 
 
@@ -8677,27 +8641,37 @@ def load_reused_session_agent_history(
     turn: int | None = None,
     expires_schema: dict[str, Any] = AGENT_EXPIRES_IN_TURNS_SCHEMA,
     response_json_repair: bool = False,
+    *,
+    resume_from_request: bool = False,
 ) -> ReusedAgentHistory:
     selected_turn_dir = last_completed_state_turn(
         state_session_dir, turn,
         required_file=STATE_RESUMABLE_AGENT_TURN_ARTIFACTS,
     )
-    runtime_state = load_state_agent_runtime_state(selected_turn_dir)
+    selected_turn = int(selected_turn_dir.name)
+    artifact_prefixes = (
+        ("request",) if resume_from_request else ("response", "request")
+    )
+    runtime_state = load_state_agent_runtime_state(
+        selected_turn_dir, artifact_prefixes=artifact_prefixes
+    )
     reused_history = load_reused_agent_turn_metadata(
         state_session_dir,
         selected_turn_dir,
         expires_schema,
         response_json_repair,
         runtime_state=runtime_state,
+        artifact_prefixes=artifact_prefixes,
     )
     if reused_history is not None:
+        if resume_from_request:
+            return replace(reused_history, next_state_turn=selected_turn)
         return resume_reused_agent_turn(
             reused_history, selected_turn_dir, expires_schema, response_json_repair
         )
-    selected_turn = int(selected_turn_dir.name)
     turn_directories = iter_completed_state_turn_directories(
         state_session_dir,
-        selected_turn,
+        selected_turn - 1 if resume_from_request else selected_turn,
     )
     turns: list[AgentTurn] = []
     active_task = ""
@@ -8827,7 +8801,9 @@ def load_reused_session_agent_history(
         active_context = state.active_context
         task_list = state.meta_task_list
 
-    if not turns and not has_summary_turn and not selected_controller_turn:
+    if not resume_from_request and not (
+        turns or has_summary_turn or selected_controller_turn
+    ):
         raise ValueError(
             "selected session turn is not an agent controller turn: "
             f"{selected_turn_dir}"
@@ -8835,7 +8811,11 @@ def load_reused_session_agent_history(
     history = replace(
         runtime_history,
         turns=tuple(turns),
-        active_task=active_task,
+        active_task=(
+            read_state_artifact(selected_turn_dir / "request_task")
+            if resume_from_request
+            else active_task
+        ),
         active_context=active_context,
         meta_task_list=tuple(task_list),
         context_summary=(
@@ -8849,7 +8829,10 @@ def load_reused_session_agent_history(
             history, None,
             turn_dir=selected_turn_dir,
             default_expires_in_turns=expires_schema["default"],
+            artifact_prefixes=artifact_prefixes,
         )
+    if resume_from_request:
+        return replace(history, next_state_turn=selected_turn)
     return resume_reused_agent_turn(
         history, selected_turn_dir, expires_schema, response_json_repair
     )
@@ -10447,7 +10430,9 @@ def run_agent_profile_tool(
 
     try:
         profile_type = normalize_agent_profile_type(profile.profile_type)
-        response_schema = agent_profile_response_schema(profile)
+        response_schema, schema_instructions = split_schema_instructions(
+            agent_profile_response_schema(profile), "json_schema"
+        )
         prompts = agent_system_prompts(settings)
         worker_prompt_parts = [prompts["worker_system_prompt"]]
         if settings.add_line_numbers:
@@ -10472,7 +10457,10 @@ def run_agent_profile_tool(
             response_format="schema",
             json_schema=response_schema,
             additional_prompt=worker_context,
-            additional_instructions=prompts[f"agent_profile_{profile.name}"].strip(),
+            additional_instructions=join_prompt_sections(
+                prompts[f"agent_profile_{profile.name}"].strip(),
+                *schema_instructions,
+            ),
             context_prefix=format_agent_context_summary(
                 settings.context_summary,
                 model=settings.model_settings.model,
@@ -11584,10 +11572,12 @@ def execute_openai_request(
             delay_seconds = min(
                 2 ** (failed_retries - 1), API_RETRY_MAX_DELAY_SECONDS
             )
-            retry_delay = f" +{delay_seconds}s" if should_retry else ""
+            retry_delay = (
+                f"; retrying in {delay_seconds:g}s" if should_retry else ""
+            )
             failure_message = (
                 f"ERROR: {operation_name} failed "
-                f"({failed_retries + 1}/{retry_count}{retry_delay}): "
+                f"(attempt {failed_retries + 1}/{retry_count}{retry_delay}): "
                 f"{format_exception_message(exc)}"
             )
             if report_errors:
@@ -12291,6 +12281,7 @@ def run_tree_mode(
     log_path: Path | None,
     cumulative_stats: CumulativeStats,
     tree_session_stem: str = "",
+    initial_state_turn: int | None = None,
     agent_backup: AgentBackup | None = None,
     image_urls: tuple[str, ...] = (),
 ) -> int:
@@ -12299,7 +12290,11 @@ def run_tree_mode(
     log_lock = threading.Lock()
     db_lock = threading.Lock()
     state_turn_lock = threading.Lock()
-    next_state_turn = next_state_turn_index(state_session_dir)
+    next_state_turn = (
+        next_state_turn_index(state_session_dir)
+        if initial_state_turn is None
+        else initial_state_turn
+    )
 
     def append_tree_log(text: str) -> None:
         with log_lock:
@@ -13037,8 +13032,10 @@ def parse_args() -> argparse.Namespace:
         metavar=("SESSION_NAME", "TURN"),
         help=(
             "Start a new session with context and task from an existing "
-            "session's last completed turn (optionally at TURN), following "
-            "resumed sessions. Can be used with --shell, --patch, and --agent"
+            "session, following resumed sessions. Use TURN verbatim as the starting "
+            "turn when specified; otherwise resume the latest saved progress. Agent "
+            "mode restarts an explicit TURN from its request checkpoint. Can be "
+            "used with --shell, --patch, and --agent"
         ),
     )
 
@@ -14144,6 +14141,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 1
         args.resume_session = args.resume_session[0]
+    requested_resume_session_turn = resume_session_turn
 
     if args.remove_expired_data is not None:
         return handle_remove_expired_data(args.remove_expired_data)
@@ -14923,6 +14921,9 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                                     agent_context_expires
                                 ),
                                 response_json_repair=response_json_repair,
+                                resume_from_request=(
+                                    requested_resume_session_turn is not None
+                                ),
                             )
                         )
                         reused_agent_active_context = (
@@ -14947,10 +14948,24 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                         reasoning_turn_dir = reused_shell_turn.turn_dir
                     elif reused_patch_turn is not None:
                         reasoning_turn_dir = reused_patch_turn.turn_dir
+                    elif agent_mode and requested_resume_session_turn is not None:
+                        previous_turn = next(
+                            iter_completed_state_turn_directories(
+                                resume_state_session_dir,
+                                maximum_turn=requested_resume_session_turn - 1,
+                                reverse=True,
+                            ),
+                            None,
+                        )
+                        reasoning_turn_dir = (
+                            previous_turn[1] if previous_turn is not None else None
+                        )
                     else:
                         reasoning_turn_dir = resume_turn_dir
-                    reasoning_items = load_state_reasoning_items(
-                        reasoning_turn_dir
+                    reasoning_items = (
+                        load_state_reasoning_items(reasoning_turn_dir)
+                        if reasoning_turn_dir is not None
+                        else ()
                     )
                     reused_file_names = [
                         path for path, _ in reused_file_records
@@ -14963,14 +14978,18 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        if args.estimate_only:
-            if resume_session_name is not None:
-                state_turn = (
-                    resume_session_turn + 1
-                    if resume_session_turn is not None
-                    else next_state_turn_index(resume_state_session_dir)
-                )
-        else:
+        if requested_resume_session_turn is not None:
+            state_turn = requested_resume_session_turn
+        elif (
+            reused_agent_history is not None
+            and reused_agent_history.next_state_turn is not None
+        ):
+            state_turn = reused_agent_history.next_state_turn
+        elif resume_session_turn is not None:
+            state_turn = resume_session_turn + 1
+        elif resume_session_name is not None:
+            state_turn = next_state_turn_index(resume_state_session_dir)
+        if not args.estimate_only:
             try:
                 state_session_dir.mkdir(parents=True, exist_ok=False)
                 if resume_session_name is not None:
@@ -14990,18 +15009,12 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                             STATE_RESUME_SESSION_TURN_ARTIFACT,
                             str(maximum_turn),
                         )
-                state_turn = next_state_turn_index(state_session_dir)
             except Exception as exc:
                 print(
                     f"ERROR: Failed to create state directory {state_session_dir}: {exc}",
                     file=sys.stderr,
                 )
                 return 1
-        if (
-            reused_agent_history is not None
-            and reused_agent_history.next_state_turn is not None
-        ):
-            state_turn = reused_agent_history.next_state_turn
 
     patch_branch_name: str | None = None
     patch_repo_root: Path | None = None
@@ -15182,6 +15195,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             log_path=log_path,
             cumulative_stats=cumulative_stats,
             tree_session_stem=tree_session_stem,
+            initial_state_turn=state_turn,
             agent_backup=agent_backup,
             image_urls=image_urls,
         )
