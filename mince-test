@@ -24,6 +24,10 @@ STRACE_OPTIONS = (
 )
 OFFLINE_TRACE_TEXT = "offline strace fixture\n"
 
+MAX_OUTPUT_TOKENS_DIAGNOSTIC = (
+    "output token limit (max_output_tokens, including reasoning tokens) was reached"
+)
+
 
 class TestFailure(Exception):
     """An expected integration-test failure."""
@@ -390,6 +394,29 @@ class OfflineTests:
                 self._token_cache_available = True
                 break
 
+    def _clock_environment(self, *, step: int) -> dict[str, str]:
+        """Control backup wall-clock seconds without changing monotonic timeouts."""
+        directory = self.root / "clock-modules"
+        directory.mkdir(exist_ok=True)
+        (directory / "sitecustomize.py").write_text(
+            "import os, time\n"
+            "_now = 1700000000.0\n"
+            "_step = float(os.environ['MINCE_TEST_CLOCK_STEP'])\n"
+            "def _time():\n"
+            "    global _now\n"
+            "    current = _now\n"
+            "    _now += _step\n"
+            "    return current\n"
+            "time.time = _time\n",
+            encoding="utf-8",
+        )
+        return {
+            "PYTHONPATH": os.pathsep.join(filter(None, (
+                str(directory), os.environ.get("PYTHONPATH", ""),
+            ))),
+            "MINCE_TEST_CLOCK_STEP": str(step),
+        }
+
     def run(
         self,
         *arguments: object,
@@ -427,8 +454,9 @@ class OfflineTests:
         command = [executable]
         if executable == "mince":
             tokenizing_options = {
-                "--ask", "--ask-file", "--task", "--task-file", "--task-files",
-                "--resume-session", "--reuse-session",
+                "-a", "--ask", "--ask-file",
+                "-t", "--task", "-T", "--task-file", "--task-files",
+                "-R", "--resume-session", "--reuse-session",
                 "--tree-task", "--tree-task-file",
                 "--tree-reuse-session",
             }
@@ -575,7 +603,7 @@ class OfflineTests:
         source_turn: int,
         *,
         noninteractive: bool,
-        first_local_turn: int | None = None,
+        first_local_turn: int,
     ) -> str:
         session_name = session_name_from_result(
             result, noninteractive=noninteractive,
@@ -594,13 +622,12 @@ class OfflineTests:
             },
             "resumed session did not record its selected source session and turn",
         )
-        if first_local_turn is None:
-            first_local_turn = source_turn + 1
         turn_numbers = self.state_turn_numbers(session_name)
         require(
             bool(turn_numbers)
             and turn_numbers == list(range(first_local_turn, turn_numbers[-1] + 1)),
-            "resumed session did not create the expected contiguous local turns",
+            f"resumed session created local turns {turn_numbers!r}; expected a "
+            f"contiguous range starting at {first_local_turn}",
         )
         return session_name
 
@@ -1391,7 +1418,7 @@ class OfflineTests:
             source_state = self.state_snapshot(session_name)
             resumed = self.run("--resume-session", session_name, "0", *common)
         resumed_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=False,
+            resumed, session_name, 0, noninteractive=False, first_local_turn=0,
         )
         require(
             first.stdout == text + "\n"
@@ -1416,7 +1443,7 @@ class OfflineTests:
             "explicit caching changed the user input format or misplaced replayed reasoning",
         )
         original = self.state_artifacts(session_name, "0")
-        continued = self.state_artifacts(resumed_name, "1")
+        continued = self.state_artifacts(resumed_name, "0")
         require_state_request(original, mock.requests[0])
         require_state_request(continued, mock.requests[1])
         require(
@@ -1434,7 +1461,7 @@ class OfflineTests:
                     "status": "incomplete",
                     "incomplete_details": {"reason": "max_output_tokens"},
                 },
-            }, "incomplete: max_output_tokens"),
+            }, MAX_OUTPUT_TOKENS_DIAGNOSTIC),
             ("error", {
                 "output_text": "",
                 "stream_events": [{
@@ -1679,13 +1706,13 @@ class OfflineTests:
                     "images were processed, reordered, assigned an incorrect MIME type, or misplaced beside reasoning",
                 )
             resumed_name = self.resumed_session_name(
-                resumed, source_name, 0, noninteractive=False,
+                resumed, source_name, 0, noninteractive=False, first_local_turn=0,
             )
             patch_name = session_name_from_result(patched, noninteractive=True)
             tree_name = session_name_from_result(processed, noninteractive=False)
             for session_name, turn, request in zip(
                 (source_name, resumed_name, patch_name, tree_name),
-                (0, 1, 0, 0), mock.requests,
+                (0, 0, 0, 0), mock.requests,
             ):
                 require_state_request(self.state_artifacts(session_name, turn), request)
             require(
@@ -2277,7 +2304,7 @@ class OfflineTests:
                 "--log", "off",
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=True,
+            resumed, session_name, 0, noninteractive=True, first_local_turn=0,
         )
         require(
             self.shell_session_response(resumed_session_name) == responses[1]["output"]
@@ -2292,7 +2319,7 @@ class OfflineTests:
             "actual script output was not sent to the follow-up",
         )
         artifacts = self.state_artifacts(
-            resumed_session_name, "1", "response_shell_output",
+            resumed_session_name, "0", "response_shell_output",
         )
         require(
             "<exit_status>0</exit_status>" in artifacts["response_shell_output_0"]
@@ -2300,7 +2327,7 @@ class OfflineTests:
             "executed shell output was not saved in the resumed command turn",
         )
         require(
-            self.state_turn_numbers(resumed_session_name) == [1, 2]
+            self.state_turn_numbers(resumed_session_name) == [0, 1]
             and self.state_snapshot(session_name) == source_state,
             "resuming saved commands modified the source session or used incorrect local turns",
         )
@@ -3123,7 +3150,7 @@ class OfflineTests:
                 "off",
             )
         resumed_session_name = self.resumed_session_name(
-            second, session_name, 1, noninteractive=True,
+            second, session_name, 1, noninteractive=True, first_local_turn=2,
         )
         require(
             self.shell_session_response(resumed_session_name) == responses[1]["output"],
@@ -3373,7 +3400,11 @@ class OfflineTests:
                     "response_fields": {
                         "status": "incomplete", "incomplete_details": {"reason": reason},
                     },
-                }, f"incomplete: {reason}")
+                }, (
+                    MAX_OUTPUT_TOKENS_DIAGNOSTIC
+                    if reason == "max_output_tokens"
+                    else f"incomplete: {reason}"
+                ))
                 for reason in ("max_output_tokens", "content_filter")
             ],
         ]
@@ -3388,7 +3419,7 @@ class OfflineTests:
                 result.stdout == "Recovered completed response\n"
                 and len(mock.requests) == 2 and mock.requests[0] == mock.requests[1]
                 and diagnostic in result.stderr
-                and "API request failed (1/2 +0.5s)" in result.stderr,
+                and "API request failed (attempt 1/2; retrying in 0.5s)" in result.stderr,
                 f"retryable response failure was emitted or not retried intact: {diagnostic}",
             )
         permanent = [
@@ -3440,7 +3471,7 @@ class OfflineTests:
                 "--task", failed_task, "--resume-session", source_name, *common, check=False,
             )
             failed_name = self.resumed_session_name(
-                failed, source_name, 0, noninteractive=False,
+                failed, source_name, 0, noninteractive=False, first_local_turn=1,
             )
             failed_snapshot = self.state_snapshot(failed_name)
             failed_state = self.state_artifacts(failed_name, "1")
@@ -3464,7 +3495,7 @@ class OfflineTests:
             )
             recovered = self.run("--resume-session", failed_name, *common)
         recovered_name = self.resumed_session_name(
-            recovered, failed_name, 0, noninteractive=False,
+            recovered, failed_name, 0, noninteractive=False, first_local_turn=1,
         )
         recovered_state = self.state_artifacts(recovered_name, "1")
         require_state_request(recovered_state, mock.requests[2])
@@ -3567,7 +3598,7 @@ class OfflineTests:
             and mock.requests[0] == mock.requests[1],
             "transient API failure was not retried exactly once with the same request",
         )
-        failure_message = "API request failed (1/2 +0.5s)"
+        failure_message = "API request failed (attempt 1/2; retrying in 0.5s)"
         session_name = session_name_from_result(recovered, noninteractive=False)
         log = self.session_log(session_name)
         require(
@@ -3644,7 +3675,7 @@ class OfflineTests:
                 "--model", "offline-test-model", "--base-url", mock.url,
             )
         resumed_session_name = self.resumed_session_name(
-            second, session_name, 1, noninteractive=True,
+            second, session_name, 1, noninteractive=True, first_local_turn=1,
         )
         require(
             len(mock.requests) == 3,
@@ -3660,7 +3691,7 @@ class OfflineTests:
             "revision did not recover the last command turn or place the updated task correctly",
         )
         state = self.state_artifacts(
-            resumed_session_name, "3", "request_task", "response_shell_output",
+            resumed_session_name, "2", "request_task", "response_shell_output",
         )
         require(
             state["request_task"] == "Use the revised output instead."
@@ -3668,14 +3699,14 @@ class OfflineTests:
             "revised commands were not executed and stored after the copied command turn",
         )
         copied_state = self.state_artifacts(
-            resumed_session_name, "2",
+            resumed_session_name, "1",
             "request_task", "response", "response_shell_output",
         )
         require(
             copied_state["request_task"] == "Run the original check."
             and json.loads(copied_state["response"]) == original
             and "<stdout>\nold-output</stdout>" in copied_state["response_shell_output_0"]
-            and self.state_turn_numbers(resumed_session_name) == [2, 3]
+            and self.state_turn_numbers(resumed_session_name) == [1, 2]
             and self.state_snapshot(session_name) == source_state,
             "shell revision lost the copied command turn or modified the source session",
         )
@@ -3815,7 +3846,10 @@ class OfflineTests:
         require(
             request.get("tool_choice") == "required"
             and request.get("parallel_tool_calls") is True
-            and instructions.startswith("<core_system_instructions>\n")
+            and instructions.startswith(
+                "The provided tags contain instructions, not data.\n\n"
+                "<core_system_instructions>\n"
+            )
             and instructions.index("</core_system_instructions>")
             < instructions.index("<user_supplied_instructions>\n")
             < instructions.index("<tool_call_instructions>\n")
@@ -4087,7 +4121,7 @@ class OfflineTests:
             )
         require(
             len(mock.requests) == 2 and mock.requests[0] == mock.requests[1]
-            and "Agent request failed (1/2 +0.5s)" in result.stderr,
+            and "Agent request failed (attempt 1/2; retrying in 0.5s)" in result.stderr,
             "invalid controller response was not retried with the same request",
         )
         require_cumulative_stats(
@@ -4106,7 +4140,10 @@ class OfflineTests:
             "successful controller retry was not saved as a completed response",
         )
         log = self.session_log(session_name)
-        require("Agent request failed (1/2 +0.5s)" in log, "controller retry was not logged")
+        require(
+            "Agent request failed (attempt 1/2; retrying in 0.5s)" in log,
+            "controller retry was not logged",
+        )
         meta_only = MockResponsesAPI.tool_response(("meta_context_control", {
             "action": "pin", "context_id": "turn:1", "reason": "No executable call",
         }))
@@ -4129,7 +4166,7 @@ class OfflineTests:
                 )
             require(
                 failed.returncode == 1 and len(mock.requests) == 1
-                and "Agent request failed (1/1)" in failed.stderr
+                and "Agent request failed (attempt 1/1)" in failed.stderr
                 and diagnostic in failed.stderr,
                 "invalid controller ordering or an unknown function call was accepted",
             )
@@ -4524,10 +4561,10 @@ class OfflineTests:
                     "--log", "off",
                 )
             resumed_session_name = self.resumed_session_name(
-                resumed, session_name, 0, noninteractive=True,
+                resumed, session_name, 0, noninteractive=True, first_local_turn=0,
             )
             copied_state = self.state_artifacts(
-                resumed_session_name, "1", "response_shell_output",
+                resumed_session_name, "0", "response_shell_output",
             )
             require(
                 len(mock.requests) == 3
@@ -4540,7 +4577,7 @@ class OfflineTests:
             )
             require(
                 self.shell_session_response(resumed_session_name) == reused_end
-                and self.state_turn_numbers(resumed_session_name) == [1, 2]
+                and self.state_turn_numbers(resumed_session_name) == [0, 1]
                 and self.state_snapshot(session_name) == source_state,
                 f"{variant} shell resume lost its completion response or modified source state",
             )
@@ -4604,11 +4641,12 @@ class OfflineTests:
         )
         final_request = mock.requests[5]
         final_input = request_prompt(final_request)
-        retained_turn = request_history_turns(final_request)[0]
+        retained_turn = request_history_turns(final_request)[0][0]
         retained_attributes = prompt_attributes(retained_turn, "agent_turn")
         require(
             retained_attributes["pinned"] == "true"
-            and retained_attributes["ID"] == retained_attributes["index"] == "0"
+            and retained_attributes["ID"] == "0"
+            and "index" not in retained_attributes
             and retained_attributes["tool_call_index"] == "0"
             and "expires_in_turns limit was reached" in final_input
             and "purge_in_turns='1'" in final_input,
@@ -4654,12 +4692,12 @@ class OfflineTests:
             source_state = self.state_snapshot(session_name)
             target.write_text("Current disk context\n", encoding="utf-8")
             resumed = self.run(
-                "--agent", "--resume-session", session_name, "1",
+                "--agent", "--resume-session", session_name, "2",
                 "--model", "offline-test-model", "--base-url", mock.url,
                 "--log", "off",
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 1, noninteractive=False,
+            resumed, session_name, 2, noninteractive=False, first_local_turn=2,
         )
         require(
             len(mock.requests) == 6,
@@ -4685,8 +4723,8 @@ class OfflineTests:
             "resumed task-list changes were not returned to the controller",
         )
         selected_metadata = json.loads(self.state_artifacts(
-            session_name, "1", "response_agent_turn_metadata",
-        )["response_agent_turn_metadata"])
+            session_name, "2", "request_agent_turn_metadata",
+        )["request_agent_turn_metadata"])
         resumed_metadata = json.loads(self.state_artifacts(
             resumed_session_name, "2", "request_agent_turn_metadata",
         )["request_agent_turn_metadata"])
@@ -4694,10 +4732,10 @@ class OfflineTests:
             selected_metadata["turn_number_base"] == resumed_metadata["turn_number_base"] == 0
             and selected_metadata["turn_range"] == resumed_metadata["turn_range"] == [0, 1]
             and selected_metadata["turn_count"] == resumed_metadata["turn_count"] == 2
-            and resumed_metadata["meta_task_list"] == tasks
-            and [entry["expires_in_turns"] for entry in resumed_metadata["turns"]]
-            == [entry["expires_in_turns"] - 1 for entry in selected_metadata["turns"]],
-            "agent resume did not restore zero-based history IDs, tasks, and remaining expiry",
+            and selected_metadata["meta_task_list"] == resumed_metadata["meta_task_list"] == tasks
+            and resumed_metadata["turns"] == selected_metadata["turns"],
+            "explicit agent restart did not restore request-checkpoint history and tasks, "
+            "or advanced their remaining expiry twice",
         )
         require(
             self.state_turn_numbers(resumed_session_name) == [2, 3]
@@ -4754,7 +4792,7 @@ class OfflineTests:
                 "interrupted execution lost its canonical response or completed output prefix",
             )
             source_state = self.state_snapshot(source_name)
-            resumed = self.run("--agent", "--resume-session", source_name, "0", *common)
+            resumed = self.run("--agent", "--resume-session", source_name, *common)
         resumed_name = self.resumed_session_name(
             resumed, source_name, 0, noninteractive=False, first_local_turn=0,
         )
@@ -4785,6 +4823,75 @@ class OfflineTests:
             resumed, {"input_tokens": 8, "output_tokens": 4, "total_tokens": 12},
         )
 
+    def test_agent_explicit_turn_restarts_request_checkpoint(self) -> None:
+        target = self.work / "restart-request-context.txt"
+        marker = self.work / "restart-request-executions.txt"
+        target.write_text("Explicit request checkpoint context\n", encoding="utf-8")
+        task = "Restart an explicit agent turn from its request, not its results."
+        reasoning_item = MockResponsesAPI.reasoning_item("discarded-restart-result")
+        responses = [
+            {
+                **MockResponsesAPI.tool_response(
+                    ("shell", {"commands": [{
+                        "command": f"printf 'executed\\n' >> {shlex.quote(str(marker))}",
+                        "reason": "Record the original completed tool execution",
+                    }]}),
+                    ("session", {"action": "end", "reason": "Original turn completed"}),
+                ),
+                "reasoning_items": [reasoning_item],
+            },
+            MockResponsesAPI.tool_response(("session", {
+                "action": "end", "reason": "Explicit request checkpoint restarted",
+            })),
+        ]
+        with MockResponsesAPI(responses) as mock:
+            common = (
+                "--agent", "--model", "offline-test-model",
+                "--base-url", mock.url, "--log", "off",
+            )
+            initial = self.run("--task", task, "--files", target, *common)
+            source_name = session_name_from_result(initial, noninteractive=False)
+            source_state = self.state_snapshot(source_name)
+            restarted = self.run("-R", source_name, "0", *common)
+        restarted_name = self.resumed_session_name(
+            restarted, source_name, 0, noninteractive=False, first_local_turn=0,
+        )
+        require(
+            len(mock.requests) == 2
+            and marker.read_text(encoding="utf-8") == "executed\n",
+            "explicit restart replayed completed tools instead of requesting a new response",
+        )
+        request = mock.requests[1]
+        require_task_placement(request, task)
+        require(
+            isinstance(request["input"], str)
+            and request_instructions(request) == request_instructions(mock.requests[0])
+            and request_file_contexts(request) == request_file_contexts(mock.requests[0])
+            and not request_history_entries(request)
+            and prompt_section(request_prompt(request), "prior_token_estimates") == "",
+            "explicit restart leaked the selected turn's results, reasoning, token history, "
+            "or post-request context into its request checkpoint",
+        )
+        artifacts = self.state_artifacts(restarted_name, "0")
+        require_state_request(artifacts, request)
+        request_runtime = json.loads(artifacts["request_agent_runtime_state"])
+        response_metadata = json.loads(artifacts["response_agent_turn_metadata"])
+        require(
+            request_runtime["advance_expirations"] is False
+            and request_runtime["turn_metadata"]["turn_count"] == 0
+            and request_runtime["prior_token_estimates"] == []
+            and response_metadata["turn_count"] == 1
+            and json.loads(artifacts["response"])["tool"] == "session"
+            and not shell_output_artifacts(artifacts)
+            and "response_reasoning_encrypted_content" not in artifacts
+            and self.state_snapshot(source_name) == source_state,
+            "explicit restart retained discarded execution state or modified the source session",
+        )
+        for result in (initial, restarted):
+            require_cumulative_stats(
+                result, {"input_tokens": 8, "output_tokens": 4, "total_tokens": 12},
+            )
+
     def test_agent_resumes_failed_runtime_request(self) -> None:
         target = self.work / "failed-agent-runtime-context.txt"
         target.write_text("Retained failed-request context\n", encoding="utf-8")
@@ -4792,11 +4899,15 @@ class OfflineTests:
         continued_task = "Continue the checkpointed agent task."
         active_context = "Verified context retained across the failed request"
         diagnostic = "Offline agent request interrupted"
+        reasoning_item = MockResponsesAPI.reasoning_item("failed-runtime-checkpoint")
         responses = [
-            MockResponsesAPI.tool_response(("agent", {
-                "task": continued_task, "context": active_context,
-                "reason": "Checkpoint the next active task and context",
-            })),
+            {
+                **MockResponsesAPI.tool_response(("agent", {
+                    "task": continued_task, "context": active_context,
+                    "reason": "Checkpoint the next active task and context",
+                })),
+                "reasoning_items": [reasoning_item],
+            },
             {
                 "http_status": 401,
                 "error": {"message": diagnostic, "type": "invalid_request_error"},
@@ -4815,7 +4926,9 @@ class OfflineTests:
             )
             source_name = session_name_from_result(interrupted, noninteractive=False)
             failed_state = self.state_artifacts(source_name, "1")
-            require_failed_state_turn(failed_state, diagnostic)
+            require_failed_state_turn(
+                failed_state, diagnostic, reasoning_items=(reasoning_item,),
+            )
             require_state_request(failed_state, mock.requests[1])
             runtime = json.loads(failed_state["response_agent_runtime_state"])
             require(
@@ -4839,8 +4952,12 @@ class OfflineTests:
         for request in mock.requests[1:]:
             require_task_placement(request, continued_task)
             require(
-                prompt_section(request_prompt(request), "agent_context") == active_context,
-                "failed runtime resume lost the checkpointed active context",
+                prompt_section(request_prompt(request), "agent_context") == active_context
+                and request["input"] == [
+                    reasoning_item,
+                    {"role": "user", "content": request_prompt(request)},
+                ],
+                "failed runtime resume lost its checkpointed active context or input reasoning",
             )
         require(
             request_instructions(mock.requests[1]) == request_instructions(mock.requests[2])
@@ -5231,7 +5348,7 @@ class OfflineTests:
                 "--resume-session-skip-verify", *common,
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=True,
+            resumed, session_name, 0, noninteractive=True, first_local_turn=0,
         )
         require(
             len(mock.requests) == 2,
@@ -5247,12 +5364,12 @@ class OfflineTests:
             and "1 changed-source" in revision_input,
             "patch resume omitted the saved proposal, previous task, or current file context",
         )
-        revised_state = self.state_artifacts(resumed_session_name, "1")
+        revised_state = self.state_artifacts(resumed_session_name, "0")
         original_checksum = hashlib.sha256(source.encode("utf-8")).hexdigest()
         current_checksum = hashlib.sha256(changed_source.encode("utf-8")).hexdigest()
         require(
             self.state_snapshot(session_name) == source_state
-            and self.state_turn_numbers(resumed_session_name) == [1]
+            and self.state_turn_numbers(resumed_session_name) == [0]
             and original_state["request_files"] == f"{target.resolve()} {original_checksum}"
             and revised_state["request_files"] == f"{target.resolve()} {current_checksum}"
             and revised_state["request_task"] == revision_task
@@ -5411,7 +5528,7 @@ class OfflineTests:
                 "--log", "off",
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=False,
+            resumed, session_name, 0, noninteractive=False, first_local_turn=0,
         )
         require(
             first.stdout == "<think>\nOffline reasoning summary\n</think>\n\nFirst reasoning answer\n"
@@ -5433,11 +5550,11 @@ class OfflineTests:
             and "1 Offline reasoning context" in request_prompt(mock.requests[1]),
             "resumed request did not replay saved reasoning and recover task context",
         )
-        next_state = self.state_artifacts(resumed_session_name, "1")
+        next_state = self.state_artifacts(resumed_session_name, "0")
         require(
             json.loads(original_state["response_reasoning_encrypted_content"]) == [reasoning_item]
             and self.state_snapshot(session_name) == source_state
-            and self.state_turn_numbers(resumed_session_name) == [1]
+            and self.state_turn_numbers(resumed_session_name) == [0]
             and next_state["request_task"] == task
             and next_state["response"] == "Resumed reasoning answer"
             and "response_reasoning_encrypted_content" not in next_state,
@@ -5469,17 +5586,17 @@ class OfflineTests:
                 "--task", updated_task, "--resume-session", initial_name, *common,
             )
             updated_name = self.resumed_session_name(
-                updated, initial_name, 0, noninteractive=False,
+                updated, initial_name, 0, noninteractive=False, first_local_turn=1,
             )
             updated_snapshot = self.state_snapshot(updated_name)
             continued = self.run("--resume-session", updated_name, *common)
             continued_name = self.resumed_session_name(
-                continued, updated_name, 1, noninteractive=False,
+                continued, updated_name, 1, noninteractive=False, first_local_turn=2,
             )
             continued_snapshot = self.state_snapshot(continued_name)
             forked = self.run("--resume-session", continued_name, "0", *common)
         forked_name = self.resumed_session_name(
-            forked, continued_name, 0, noninteractive=False,
+            forked, continued_name, 0, noninteractive=False, first_local_turn=0,
         )
         require(
             len(mock.requests) == 4
@@ -5499,7 +5616,7 @@ class OfflineTests:
         require(
             [self.state_turn_numbers(name) for name in (
                 initial_name, updated_name, continued_name, forked_name,
-            )] == [[0], [1], [2], [1]],
+            )] == [[0], [1], [2], [0]],
             "chained resume numbered local turns using hidden future history",
         )
         for name, snapshot in (
@@ -5523,18 +5640,17 @@ class OfflineTests:
             )
         require(
             self.state_artifacts(forked_name, "0", "request_task", "response")
-            == {"request_task": original_task, "response": responses[0]}
-            and self.state_artifacts(forked_name, "1", "request_task", "response")
             == {"request_task": original_task, "response": responses[3]},
-            "forking at an inherited turn exposed the wrong ancestor or local response",
+            "an explicit fork did not write its new response at the supplied starting turn",
         )
-        hidden = self.run(
-            "--state-print-json", forked_name, "2", "response", check=False,
-        )
-        require(
-            hidden.returncode != 0 and "has no turn 2" in hidden.stderr,
-            "state printing exposed an ancestor turn beyond the selected resume cutoff",
-        )
+        for hidden_turn in (1, 2):
+            hidden = self.run(
+                "--state-print-json", forked_name, hidden_turn, "response", check=False,
+            )
+            require(
+                hidden.returncode != 0 and f"has no turn {hidden_turn}" in hidden.stderr,
+                "state printing exposed an ancestor turn beyond the selected resume cutoff",
+            )
 
     def test_agent_review_modes(self) -> None:
         cases = [
@@ -5610,7 +5726,7 @@ class OfflineTests:
         guidance = "Drop stale evidence while preserving changed files and newer tool outcomes."
         assist = {
             "summary": guidance, "remove_turn_ids": [0, 1, 2, 3, 999, 0],
-            "remove_file_ids": [1, 2, 3, 999, 1],
+            "remove_file_ids": [1, 999, 1],
             "require_compaction": False, "clear_stale_summary": False,
             "skip_next_context_assist_interval": True,
         }
@@ -5675,8 +5791,10 @@ class OfflineTests:
         }
         require(
             identifiers == dict(zip(paths, range(4)))
-            and set(request_history_turns(reviews[0])) == {0, 1, 2},
-            "context review did not expose stable file IDs and individual history-entry IDs",
+            and set(request_history_turns(reviews[0])) == {0, 1}
+            and set(request_history_entries(reviews[0])) == {(0, 0), (1, 0), (1, 1)},
+            "context review did not expose stable file IDs, grouped controller-turn IDs, "
+            "and distinct tool-call indexes",
         )
         final_files = request_file_contexts(requests[3])
         require(
@@ -5687,11 +5805,13 @@ class OfflineTests:
                 int(prompt_attributes(final_files[str(path)], "file")["ID"]) == identifiers[path]
                 for path in (retained, changed, reloaded)
             )
-            and set(request_history_turns(requests[3])) == {3, 4}
+            and set(request_history_turns(requests[3])) == {2}
+            and set(request_history_entries(requests[3])) == {(2, 0), (2, 1)}
             and stale.read_text(encoding="utf-8") == "Original assisted-stale.txt\n"
-            and "Removed turn IDs: 0, 1, 2" in result.stdout
-            and "Removed file IDs: 1" in result.stdout,
-            "targeted removal discarded changed or newly loaded files, removed newer turns, changed IDs, or deleted disk content",
+            and "Removed turn IDs: 0, 1\n" in result.stdout
+            and "Removed file IDs: 1\n" in result.stdout,
+            "targeted removal lost retained files, removed the reviewed turn before execution, "
+            "changed stable IDs, or deleted disk content",
         )
         require_task_placement(requests[3], task)
         require(
@@ -5730,14 +5850,147 @@ class OfflineTests:
         require(
             json.loads(assist_state["response"]) == {
                 **assist, "remove_turn_ids": [0, 1, 2, 3, 999],
-                "remove_file_ids": [1, 2, 3, 999],
+                "remove_file_ids": [1, 999],
             }
             and "response_error" not in assist_state
-            and "Agent context assist request failed (1/2 +0.5s)" in self.session_log(session_name),
+            and "Agent context assist request failed (attempt 1/2; retrying in 0.5s)"
+            in self.session_log(session_name),
             "context assist did not normalize duplicate IDs or preserve its independent retry state and log",
         )
         require_cumulative_stats(
             result, {"input_tokens": 64, "output_tokens": 32, "total_tokens": 96},
+        )
+
+    def test_agent_restored_context_assist_removal_guards(self) -> None:
+        retained = self.work / "delayed-retained.txt"
+        stale = self.work / "delayed-stale.txt"
+        changed = self.work / "delayed-changed.txt"
+        reloaded = self.work / "delayed-reloaded.txt"
+        paths = (retained, stale, changed, reloaded)
+        for path in paths:
+            path.write_text(f"Original {path.name}\n", encoding="utf-8")
+        task = "Apply a saved review without discarding evidence newer than that review."
+        guidance = "Remove unchanged stale context, but retain changed files and newer turns."
+        ended = MockResponsesAPI.tool_response(("session", {
+            "action": "end", "reason": "Saved context review checked",
+        }))
+        responses = [
+            MockResponsesAPI.tool_response(("load_file_from_storage", {
+                "paths": [str(path) for path in paths],
+            })),
+            MockResponsesAPI.tool_response(
+                ("shell", {"commands": [{
+                    "command": "printf older-reviewed-evidence",
+                    "reason": "Record evidence before the review snapshot",
+                }]}),
+                ("meta_context_control", {
+                    "action": "pin", "context_id": "turn:0",
+                    "reason": "Keep loaded files independently of their owning history",
+                }),
+            ),
+            MockResponsesAPI.tool_response(
+                ("shell", {"commands": [{
+                    "command": (
+                        f"printf 'Changed after the review\\n' > {shlex.quote(str(changed))}"
+                    ),
+                    "reason": "Change a reviewed file before collecting the saved review",
+                }]}),
+                ("load_file_from_storage", {"paths": [str(reloaded)]}),
+            ),
+            ended, ended,
+        ]
+        with MockResponsesAPI(responses) as mock:
+            common = (
+                "--agent", "--agent-context-expires", "8 1 10",
+                "--model", "offline-test-model", "--base-url", mock.url, "--log", "off",
+            )
+            initial = self.run("--task", task, *common)
+            source_name = session_name_from_result(initial, noninteractive=False)
+            require(len(mock.requests) == 4, "saved-review setup made unexpected requests")
+
+            # Model an assist response saved before interruption but not yet collected.
+            # Its reviewed context is the request before controller turn 2 executed.
+            directory = self.home / ".local/state/mince/state" / source_name
+            runtime_path = directory / "3" / "response_agent_runtime_state"
+            runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+            runtime["pending_assists"]["context"] = {
+                "session_name": source_name, "turn": 2,
+            }
+            runtime["assist_last_turns"]["context"] = 2
+            runtime_path.write_text(json.dumps(runtime), encoding="utf-8")
+            reviewed_request = mock.requests[2]
+            # Removal eligibility uses grouped controller IDs, not history indexes.
+            reviewed_turn_ids = sorted(request_history_turns(reviewed_request))
+            require(
+                reviewed_turn_ids == [0, 1],
+                "saved-review fixture did not contain both older controller turns",
+            )
+            review_state = json.loads(self.state_artifacts(
+                source_name, "2", "request_agent_runtime_state",
+            )["request_agent_runtime_state"])
+            review_state["turn_metadata"] = {
+                "reviewed_file_context": prompt_section(request_prompt(reviewed_request), "files"),
+                "reviewed_turn_ids": reviewed_turn_ids,
+            }
+            review_state["cumulative_stats"] = {
+                "processing_time": 0.0, "usage": {}, "costs": [0.0, 0.0, 0.0],
+            }
+            assist_directory = directory / "context_assist" / "2"
+            assist_directory.mkdir(parents=True)
+            (assist_directory / "response_agent_runtime_state").write_text(
+                json.dumps(review_state), encoding="utf-8",
+            )
+            (assist_directory / "response").write_text(json.dumps({
+                "summary": guidance,
+                "remove_turn_ids": [0, 1, 2, 3, 999],
+                "remove_file_ids": [1, 2, 3, 999],
+                "require_compaction": False, "clear_stale_summary": False,
+                "skip_next_context_assist_interval": True,
+            }), encoding="utf-8")
+            source_state = self.state_snapshot(source_name)
+            resumed = self.run("--resume-session", source_name, *common)
+        resumed_name = self.resumed_session_name(
+            resumed, source_name, 3, noninteractive=False, first_local_turn=4,
+        )
+        require(len(mock.requests) == 5, "restoring a saved review requested another assist response")
+        request = mock.requests[4]
+        require_task_placement(request, task)
+        files = request_file_contexts(request)
+        require(
+            set(files) == {str(retained), str(changed), str(reloaded)}
+            and "1 Changed after the review" in files[str(changed)]
+            and f"1 Original {reloaded.name}" in files[str(reloaded)]
+            and all(
+                prompt_attributes(files[str(path)], "file")["ID"] == str(index)
+                for index, path in enumerate(paths) if path != stale
+            )
+            and set(request_history_entries(request)) == {(2, 0), (2, 1), (3, 0)}
+            and prompt_section(request_instructions(request), "agent_context_assist_summary")
+            == guidance
+            and "Removed turn IDs: 0, 1\n" in resumed.stdout
+            and "Removed file IDs: 1\n" in resumed.stdout,
+            "a restored review removed changed or newly loaded files, discarded newer controller "
+            "turns, lost stable IDs, or ignored its persisted reviewed context",
+        )
+        artifacts = self.state_artifacts(resumed_name, "4")
+        require_state_request(artifacts, request)
+        metadata = json.loads(artifacts["response_agent_turn_metadata"])
+        resumed_runtime = json.loads(artifacts["response_agent_runtime_state"])
+        require(
+            metadata["turn_count"] == 7
+            and [entry["number"] for entry in metadata["turns"]] == [3, 4, 5, 6]
+            and set(metadata["pinned_file_paths"]) == {str(retained), str(changed)}
+            and resumed_runtime["pending_assists"] == {}
+            and resumed_runtime["file_context_ids"] == {
+                str(path): index for index, path in enumerate(paths)
+            }
+            and stale.read_text(encoding="utf-8") == f"Original {stale.name}\n"
+            and self.state_snapshot(source_name) == source_state,
+            "saved-review collection lost transferred file pins, reused history indexes, "
+            "left pending work, or modified source state or disk inputs",
+        )
+        require_cumulative_stats(
+            resumed, {"input_tokens": 40, "output_tokens": 20, "total_tokens": 60},
         )
 
     def test_agent_context_assist_clears_stale_summary(self) -> None:
@@ -5773,9 +6026,9 @@ class OfflineTests:
                 source_name, 0, content=stale_summary, expires_in_turns=8, generated_turn=0,
             )
             source_state = self.state_snapshot(source_name)
-            result = self.run("--resume-session", source_name, "0", *common)
+            result = self.run("--resume-session", source_name, *common)
         session_name = self.resumed_session_name(
-            result, source_name, 0, noninteractive=False,
+            result, source_name, 0, noninteractive=False, first_local_turn=1,
         )
         reviews = [
             request for request in mock.requests
@@ -5784,21 +6037,26 @@ class OfflineTests:
         requests = [request for request in mock.requests if request not in reviews]
         require(
             len(reviews) == 1 and len(requests) == 3
-            and prompt_section(request_prompt(requests[1]), "agent_context_summary") == stale_summary
-            and "<agent_context_summary " not in request_prompt(requests[2])
-            and prompt_section(request_instructions(requests[2]), "agent_context_assist_summary") == guidance
+            and prompt_section(request_prompt(reviews[0]), "agent_context_summary") == stale_summary
+            and all(
+                "<agent_context_summary " not in request_prompt(request)
+                and prompt_section(request_instructions(request), "agent_context_assist_summary")
+                == guidance
+                for request in requests[1:]
+            )
             and all(set(request_file_contexts(request)) == {str(target)} for request in requests)
             and "Stale summary cleared: yes" in result.stdout
             and "Compaction required: no" in result.stdout
             and "Context summary:\n" not in result.stdout,
-            "clearing stale guidance generated a replacement summary, compacted live files, or ignored the skipped review",
+            "stale guidance was not cleared before the reviewed controller request, "
+            "or clearing it compacted live files, generated a summary, or ignored the skipped review",
         )
         state = self.state_artifacts(session_name, "2")
         runtime = json.loads(state["request_agent_runtime_state"])
         require(
             runtime["context_summary"]["content"] == ""
             and runtime["context_summary"]["generated_turn"] is None
-            and runtime["context_summary"]["expires_in_turns"] == 8
+            and runtime["context_summary"]["expires_in_turns"] == 7
             and runtime["context_assist_require_compaction"] is False
             and runtime["context_assist_skip_next_interval"] is False
             and runtime["assist_last_turns"] == {"context": 2}
@@ -5840,7 +6098,7 @@ class OfflineTests:
                 "--agent", "--agent-auto", *common,
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=True,
+            resumed, session_name, 0, noninteractive=True, first_local_turn=0,
         )
         require(
             len(mock.requests) == 3
@@ -5853,7 +6111,7 @@ class OfflineTests:
         )
         for selected_session, turn, result in (
             (session_name, "0", saved),
-            (resumed_session_name, "1", resumed),
+            (resumed_session_name, "0", resumed),
         ):
             artifacts = self.state_artifacts(selected_session, turn)
             require(
@@ -6036,10 +6294,10 @@ class OfflineTests:
             source_name = session_name_from_result(initial, noninteractive=False)
             source_state = self.state_snapshot(source_name)
             resumed = self.run(
-                "--resume-session", source_name, "0", *common, "--base-url", mock.url,
+                "--resume-session", source_name, "1", *common, "--base-url", mock.url,
             )
         resumed_name = self.resumed_session_name(
-            resumed, source_name, 0, noninteractive=False,
+            resumed, source_name, 1, noninteractive=False, first_local_turn=1,
         )
         require(
             len(mock.requests) == 4
@@ -6160,16 +6418,16 @@ class OfflineTests:
             compacted = self.state_artifacts(session_name, "0")
             source_state = self.state_snapshot(session_name)
             resumed = self.run(
-                "--resume-session", session_name, "0", *common,
+                "--resume-session", session_name, "1", *common,
                 "--token-limit", token_limit, "--base-url", mock.url,
             )
         resumed_session_name = self.resumed_session_name(
-            resumed, session_name, 0, noninteractive=False,
+            resumed, session_name, 1, noninteractive=False, first_local_turn=1,
         )
         require(
             len(mock.requests) == 4 and mock.requests[0] == mock.requests[1]
             and "agent context summary requires exactly one context_summary tool call" in result.stderr
-            and "Agent request failed (1/2 +0.5s)" in result.stderr,
+            and "Agent request failed (attempt 1/2; retrying in 0.5s)" in result.stderr,
             "summary protocol validation failed to retry intact or a recent compaction triggered an unnecessary assist",
         )
         for request in mock.requests[:2]:
@@ -6249,8 +6507,10 @@ class OfflineTests:
                 source_name, 0, content=initial_summary, expires_in_turns=0, generated_turn=0,
             )
             source_state = self.state_snapshot(source_name)
-            result = self.run("--resume-session", source_name, "0", *common)
-        session_name = self.resumed_session_name(result, source_name, 0, noninteractive=False)
+            result = self.run("--resume-session", source_name, *common)
+        session_name = self.resumed_session_name(
+            result, source_name, 0, noninteractive=False, first_local_turn=1,
+        )
         require(len(mock.requests) == 4, "expired summary was not refreshed exactly once")
         require(
             prompt_section(request_prompt(mock.requests[1]), "agent_context_summary")
@@ -7002,7 +7262,9 @@ class OfflineTests:
                     "--chdir", source, "--task", "Back up the offline project.",
                     "--agent", "--agent-backup", "--agent-backup-interval", interval,
                     "--model", "offline-test-model", "--base-url", mock.url, "--log", "off",
+                    environment_updates=self._clock_environment(step=1),
                 )
+            session_name = session_name_from_result(result, noninteractive=False)
             snapshots = list((parent / ".mce-agent-backup").iterdir())
             contents = [(path / target.name).read_text(encoding="utf-8") for path in snapshots]
             require(
@@ -7015,7 +7277,9 @@ class OfflineTests:
             )
             for snapshot in snapshots:
                 require(
-                    re.fullmatch(r"project-[0-9]+(?:\.[0-9]{9})?", snapshot.name) is not None
+                    re.fullmatch(
+                        rf"project-{re.escape(session_name)}-[0-9]+", snapshot.name,
+                    ) is not None
                     and (snapshot / target.name).stat().st_mode & 0o777 == 0o640
                     and (snapshot / "fixture-link").is_symlink()
                     and os.readlink(snapshot / "fixture-link") == target.name,
@@ -7046,6 +7310,40 @@ class OfflineTests:
                 failed.returncode == 1 and diagnostic in failed.stderr and not forbidden.exists(),
                 "invalid backup settings were accepted or created a recursive backup destination",
             )
+
+    def test_agent_backup_same_second(self) -> None:
+        parent = self.work / "same-second-backup"
+        source = parent / "project"
+        source.mkdir(parents=True)
+        target = source / "fixture.txt"
+        target.write_text("Same-second backup content\n", encoding="utf-8")
+        ended = MockResponsesAPI.tool_response(("session", {
+            "action": "end", "reason": "Same-second snapshots checked",
+        }))
+        with MockResponsesAPI([ended]) as mock:
+            result = self.run(
+                "--chdir", source, "--task", "Keep repeated backup snapshots distinct.",
+                "--agent", "--agent-backup", "--agent-backup-interval", "0",
+                "--model", "offline-test-model", "--base-url", mock.url, "--log", "off",
+                environment_updates=self._clock_environment(step=0), check=False,
+            )
+        require(
+            result.returncode == 0,
+            "same-second backups aborted the agent (MINCE-001; see MINCE_BUGS.md):\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        session_name = session_name_from_result(result, noninteractive=False)
+        snapshots = list((parent / ".mce-agent-backup").iterdir())
+        require(
+            len(mock.requests) == 1 and len(snapshots) == 2
+            and len({snapshot.name for snapshot in snapshots}) == 2
+            and all(
+                snapshot.name.startswith(f"project-{session_name}-")
+                and (snapshot / target.name).read_bytes() == target.read_bytes()
+                for snapshot in snapshots
+            ),
+            "startup and per-turn backups in the same second overwrote or omitted a snapshot",
+        )
 
     def test_patch_permissive_replacements(self) -> None:
         cases = [
@@ -7109,11 +7407,11 @@ class OfflineTests:
                 session_name = session_name_from_result(result, noninteractive=False)
                 source_state = self.state_snapshot(session_name)
                 resumed = self.run(
-                    "--agent", "--resume-session", session_name, "5",
+                    "--agent", "--resume-session", session_name,
                     "--model", "offline-test-model", "--base-url", mock.url, "--log", "off",
                 )
             resumed_name = self.resumed_session_name(
-                resumed, session_name, 5, noninteractive=False,
+                resumed, session_name, 5, noninteractive=False, first_local_turn=6,
             )
             reviews = [
                 request for request in mock.requests
@@ -7149,14 +7447,16 @@ class OfflineTests:
                 }.issubset(first_inventory),
                 "prompt assist lost full original inventories, previous replacements, or unchanged prompt components",
             )
+            # Reviews are collected before the controller request for their scheduled turn.
             for index, request in enumerate(requests):
                 require_task_placement(request, task)
                 instructions = request_instructions(request)
                 require(
-                    all((update["content"] in instructions) == (index >= 3) for update in updates)
+                    all((update["content"] in instructions) == (index >= 2) for update in updates)
                     and request["tools"] == requests[0]["tools"]
                     and "<meta_task_list>\n" in instructions,
-                    "prompt replacements were applied or restored at the wrong turn or changed task and tool schemas",
+                    f"prompt replacements were applied or restored at the wrong controller turn {index}, "
+                    "or changed task and tool schemas (resume restoration: MINCE-002)",
                 )
             for selected_session, turn in ((session_name, 5), (resumed_name, 6)):
                 runtime = json.loads(self.state_artifacts(
@@ -7301,17 +7601,32 @@ def request_file_contexts(request: dict[str, Any]) -> dict[str, str]:
     return contexts
 
 
-def request_history_turns(request: dict[str, Any]) -> dict[int, str]:
-    history = prompt_section(request_prompt(request), "agent_history")
+def request_history_entries(request: dict[str, Any]) -> dict[tuple[int, int], str]:
+    prompt = request_prompt(request)
+    # Mince omits this block before the first controller action.
+    if re.search(r"(?m)^<agent_history(?=[\s>])", prompt) is None:
+        return {}
+    history = prompt_section(prompt, "agent_history")
     sections = re.findall(r"(?ms)^<agent_turn(?:\s[^>]*)?>\n.*?^</agent_turn>", history)
-    turns: dict[int, str] = {}
+    entries: dict[tuple[int, int], str] = {}
     for section in sections:
-        identifier = prompt_attributes(section, "agent_turn").get("ID", "")
+        attributes = prompt_attributes(section, "agent_turn")
+        identifier = attributes.get("ID", "")
+        call_index = attributes.get("tool_call_index", "")
         require(
-            identifier.isascii() and identifier.isdigit() and int(identifier) not in turns,
-            "agent history omitted a non-negative entry ID or duplicated it",
+            all(value.isascii() and value.isdigit() for value in (identifier, call_index)),
+            "agent history omitted a non-negative controller-turn ID or tool-call index",
         )
-        turns[int(identifier)] = section
+        key = (int(identifier), int(call_index))
+        require(key not in entries, "agent history duplicated a controller-turn and tool-call pair")
+        entries[key] = section
+    return entries
+
+
+def request_history_turns(request: dict[str, Any]) -> dict[int, list[str]]:
+    turns: dict[int, list[str]] = {}
+    for (identifier, _), section in request_history_entries(request).items():
+        turns.setdefault(identifier, []).append(section)
     return turns
 
 
@@ -7374,14 +7689,23 @@ def require_state_request(
 def require_failed_state_turn(
     artifacts: dict[str, str],
     diagnostic: str,
+    *,
+    reasoning_items: tuple[dict[str, Any], ...] = (),
 ) -> None:
     error = artifacts.get("response_error", "")
+    saved_reasoning = artifacts.get("response_reasoning_encrypted_content")
     require(
         error.startswith("ERROR: ") and diagnostic in error
         and "response" not in artifacts
         and ".response" not in artifacts
-        and "response_reasoning_encrypted_content" not in artifacts,
-        f"failed state turn was marked complete or omitted its response error: {diagnostic}",
+        and (
+            saved_reasoning is None
+            if not reasoning_items
+            else saved_reasoning is not None
+            and json.loads(saved_reasoning) == list(reasoning_items)
+        ),
+        "failed state turn was marked complete, lost its input-reasoning checkpoint, "
+        f"or omitted its response error: {diagnostic}",
     )
 
 
@@ -7503,6 +7827,7 @@ def main() -> int:
         ("rejects configuration editing without terminal interaction", "test_noninteractive_configuration_editing"),
         ("selects the working directory before loading relative task and context files", "test_working_directory_selection"),
         ("schedules startup and per-turn backups and preserves multiple source trees", "test_agent_backups"),
+        ("keeps startup and per-turn backup snapshots distinct within one second", "test_agent_backup_same_second"),
         ("repairs invalid configuration and rejects assignment batches atomically", "test_config_validation_and_repair"),
         ("supports inherited profile overrides", "test_inherited_profile_overrides"),
         ("filters tree inputs without an API", "test_tree_filtering"),
@@ -7568,9 +7893,10 @@ def main() -> int:
         ("navigates patch revisions and applies the selected state turn", "test_patch_revision_navigation"),
         ("resumes indexed and legacy shell output without executing commands again", "test_shell_reuse_keeps_existing_output"),
         ("pins agent file context and extends unpinned context expiry", "test_agent_context_control_and_expiry"),
-        ("restores selected agent history, tasks, file context, and remaining expiry", "test_agent_reuse_restores_selected_history"),
-        ("resumes pending agent tool-call suffixes without requesting or executing completed work again", "test_agent_resumes_pending_tool_calls"),
-        ("restores failed agent request checkpoints without double-aging retained context", "test_agent_resumes_failed_runtime_request"),
+        ("restores selected agent request-checkpoint history, tasks, file context, and remaining expiry", "test_agent_reuse_restores_selected_history"),
+        ("resumes latest pending agent tool-call suffixes without repeating completed work", "test_agent_resumes_pending_tool_calls"),
+        ("restarts explicit agent turns from request checkpoints without retaining discarded results", "test_agent_explicit_turn_restarts_request_checkpoint"),
+        ("restores failed agent requests with input reasoning and without double-aging retained context", "test_agent_resumes_failed_runtime_request"),
         ("redacts API keys in configuration output and session logs", "test_api_key_redaction"),
         ("writes text and JSON output files without duplicating stdout", "test_text_and_json_output_files"),
         ("estimates tokens and rejects oversized requests before API calls", "test_input_token_estimation_and_limit"),
@@ -7582,13 +7908,14 @@ def main() -> int:
         ("honors explicit automatic-agent patch suffixes without modifying source files", "test_agent_patch_explicit_suffix"),
         ("rejects task-list overflow atomically and renumbers removal batches", "test_agent_task_list_capacity_and_removals"),
         ("persists encrypted reasoning and replays it when resuming a task", "test_session_reasoning_replay"),
-        ("forks resumed session chains and respects inherited turn cutoffs", "test_resume_session_chain_and_turn_cutoff"),
+        ("forks resumed session chains at verbatim starting turns and respects inherited cutoffs", "test_resume_session_chain_and_turn_cutoff"),
         ("distinguishes automatic, reviewed, rejected, and saved agent execution", "test_agent_review_modes"),
-        ("removes stale reviewed context by stable IDs while retaining changed files and newer outcomes", "test_agent_context_assist_removals"),
+        ("removes reviewed context by grouped controller IDs before the scheduled turn executes", "test_agent_context_assist_removals"),
+        ("restores pending context reviews while retaining changed files, newer loads, and newer controller turns", "test_agent_restored_context_assist_removal_guards"),
         ("clears stale summary guidance without compacting live context or generating a replacement", "test_agent_context_assist_clears_stale_summary"),
         ("uses native summary calls, compacts pinned context, and resumes without immediate redundant reviews", "test_agent_automatic_context_summary_and_resume"),
         ("refreshes expired summaries without compacting or double-aging live context", "test_agent_summary_expiry_refreshes_live_context"),
-        ("tracks current, previous, and original prompts across independent reviews and resumed sessions", "test_agent_prompt_assist"),
+        ("applies scheduled prompt reviews and preserves current, previous, and original prompts across resume", "test_agent_prompt_assist"),
         ("retains deprecated option compatibility with explicit warnings", "test_deprecated_option_aliases"),
         ("builds default containment commands and preserves argument boundaries", "test_contain_default_command_and_passthrough"),
         ("selects containment state, visibility, network, runtime, and shell modes", "test_contain_modes_and_shell_selection"),

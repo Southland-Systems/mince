@@ -4408,7 +4408,14 @@ class AgentBackup:
                 backup_dir.mkdir(parents=True, exist_ok=True)
                 backup_name = f"{source_dir.name}-{self.session_name}-{timestamp}"
                 backup_path = backup_dir / backup_name
-                backup_path.mkdir()
+                suffix = 1
+                while True:
+                    try:
+                        backup_path.mkdir()
+                        break
+                    except FileExistsError:
+                        backup_path = backup_dir / f"{backup_name}-{suffix}"
+                        suffix += 1
                 backup_paths.append(backup_path)
                 completed = subprocess.run(
                     [
@@ -5787,6 +5794,13 @@ def restore_agent_runtime_state(
     )
     if restore_hook_context_scripts:
         settings.agent_hook_context_scripts = tuple(state["agent_hook_context_scripts"])
+    for name, content in state["base_system_prompts"].items():
+        setattr(settings, name, content)
+    for name in (
+        "system_prompt_overrides", "previous_system_prompts",
+        "original_system_prompts",
+    ):
+        setattr(settings, name, state[name].copy())
     settings.file_context_ids = state["file_context_ids"].copy()
     settings.prior_token_estimates = [
         tuple(entry) for entry in state["prior_token_estimates"]
@@ -8941,6 +8955,43 @@ def apply_agent_context_summary(
     pinned_turn_numbers.difference_update(summary.removed_turn_numbers)
 
 
+def agent_context_assist_reviewed_file_context(
+    request_text: str,
+    context: str,
+) -> str:
+    return "\n".join(
+        section
+        for _, section in parse_agent_readfile_contexts(context) or ()
+        if section in request_text
+    )
+
+
+def agent_context_assist_reviewed_turn_ids(
+    request_text: str,
+    turns: list[AgentTurn],
+    pinned_turn_numbers: set[int],
+    model: str,
+) -> tuple[int, ...]:
+    reviewed_turns: dict[int, bool] = {}
+    for turn_index in agent_history_turn_numbers(turns):
+        turn = turns[turn_index]
+        identifier = agent_controller_turn_number(turn, turn_index)
+        section = format_agent_history(
+            [turn],
+            turn_numbers=[turn_index],
+            pinned_turn_numbers=pinned_turn_numbers,
+            model=model,
+        )
+        reviewed_turns[identifier] = (
+            reviewed_turns.get(identifier, True) and section in request_text
+        )
+    return tuple(
+        identifier
+        for identifier, visible in reviewed_turns.items()
+        if visible
+    )
+
+
 def apply_agent_context_assist_removals(
     remove_turn_ids: list[int],
     remove_file_ids: list[int],
@@ -8953,6 +9004,7 @@ def apply_agent_context_assist_removals(
     file_expires_in_turns: dict[str, int],
     pinned_paths: set[str],
     pinned_turn_numbers: set[int],
+    reviewed_turn_ids: tuple[int, ...] = (),
 ) -> tuple[list[int], list[int]]:
     reviewed_files: dict[int, tuple[str, str]] = {}
     for path, section in parse_agent_readfile_contexts(reviewed_context) or ():
@@ -9005,7 +9057,7 @@ def apply_agent_context_assist_removals(
     retained_files = dict(file_contexts)
     removed_turn_ids: list[int] = []
     for identifier in dict.fromkeys(remove_turn_ids):
-        if identifier >= reviewed_turn:
+        if identifier >= reviewed_turn or identifier not in reviewed_turn_ids:
             continue
         turn_indexes = [
             index for index in available_turn_indexes
@@ -10016,8 +10068,9 @@ class AgentAssist:
     request_settings: AgentRunSettings | None = None
     request_turn: int = 0
     request_summary: AgentContextSummary | None = None
+    request_turn_ids: tuple[int, ...] = ()
     context_removal_handler: Callable[
-        [list[int], list[int], str, int],
+        [list[int], list[int], str, int, tuple[int, ...]],
         tuple[list[int], list[int]],
     ] | None = field(default=None, repr=False)
 
@@ -10045,6 +10098,7 @@ class AgentAssist:
             self.request_settings.cumulative_stats
         )
         self.request_summary = AgentContextSummary()
+        self.request_turn_ids = ()
         future: Future[AgentModelResult] = Future()
         self.future = future
         try:
@@ -10057,8 +10111,16 @@ class AgentAssist:
                 )
                 self.request_settings.file_context_ids = runtime_state["file_context_ids"].copy()
                 metadata = runtime_state["turn_metadata"] or {}
+                self.request_turn_ids = tuple(normalize_agent_context_assist_ids(
+                    metadata.get("reviewed_turn_ids", []), "reviewed_turn_ids"
+                ))
                 reviewed_context = metadata.get("reviewed_file_context", "")
                 if isinstance(reviewed_context, str):
+                    if "reviewed_turn_ids" not in metadata:
+                        reviewed_context = agent_context_assist_reviewed_file_context(
+                            read_optional_state_artifact(turn_dir / "request") or "",
+                            reviewed_context,
+                        )
                     self.request_settings.context = reviewed_context
                 request_history = reused_agent_runtime_history(
                     ReusedAgentHistory((), "", ""), runtime_state
@@ -10109,6 +10171,8 @@ class AgentAssist:
         user_prompt: str,
         tools: list[dict[str, Any]] | None,
         task: str,
+        *,
+        context_state: AgentResultState | None = None,
     ) -> None:
         self.collect()
         if not self.is_due():
@@ -10186,6 +10250,19 @@ class AgentAssist:
                 file=sys.stderr,
             )
             return
+        reviewed_context = ""
+        reviewed_turn_ids: tuple[int, ...] = ()
+        if self.assist_type == "context":
+            reviewed_context = agent_context_assist_reviewed_file_context(
+                request_text, self.settings.context
+            )
+            if context_state is not None:
+                reviewed_turn_ids = agent_context_assist_reviewed_turn_ids(
+                    request_text,
+                    context_state.turns,
+                    context_state.pinned_turn_numbers,
+                    self.settings.model_settings.model,
+                )
         request_text = join_prompt_sections(request_text, prompt_inventory)
         state_session_dir = (
             self.settings.state_session_dir / f"{self.assist_type}_assist"
@@ -10198,6 +10275,7 @@ class AgentAssist:
             state_session_dir=state_session_dir,
             state_turn=current_turn,
             file_paths=[],
+            context=reviewed_context,
             log_path=(
                 state_session_dir / str(current_turn) / "log"
                 if self.settings.log_enabled
@@ -10227,6 +10305,7 @@ class AgentAssist:
         self.request_settings = request_settings
         self.request_turn = current_turn
         self.request_summary = request_summary
+        self.request_turn_ids = reviewed_turn_ids
         self.settings.assist_last_turns[self.assist_type] = current_turn
         self.settings.pending_assists[self.assist_type] = {
             "session_name": self.settings.state_session_dir.name,
@@ -10242,7 +10321,10 @@ class AgentAssist:
             task,
             assist_type=self.assist_type,
             turn_metadata=(
-                {"reviewed_file_context": request_settings.context}
+                {
+                    "reviewed_file_context": request_settings.context,
+                    "reviewed_turn_ids": list(reviewed_turn_ids),
+                }
                 if self.assist_type == "context"
                 else None
             ),
@@ -10261,7 +10343,8 @@ class AgentAssist:
             assist = json.loads(result.response)
             if self.assist_type == "context":
                 self.apply_context_result(
-                    assist, request_summary, request_settings.context
+                    assist, request_summary, request_settings.context,
+                    self.request_turn_ids,
                 )
             else:
                 prompts = agent_system_prompts(self.settings)
@@ -10304,6 +10387,7 @@ class AgentAssist:
             self.future = None
             self.request_settings = None
             self.request_summary = None
+            self.request_turn_ids = ()
             if self.settings.runtime_state_checkpoint is not None:
                 self.settings.runtime_state_checkpoint()
         if request_settings.log_path is not None:
@@ -10326,6 +10410,7 @@ class AgentAssist:
         assist: dict[str, Any],
         request_summary: AgentContextSummary,
         reviewed_context: str = "",
+        reviewed_turn_ids: tuple[int, ...] = (),
     ) -> None:
         remove_turn_ids = normalize_agent_context_assist_ids(
             assist.get("remove_turn_ids", []), "remove_turn_ids"
@@ -10382,7 +10467,8 @@ class AgentAssist:
             remove_turn_ids or remove_file_ids
         ):
             removed_turn_ids, removed_file_ids = self.context_removal_handler(
-                remove_turn_ids, remove_file_ids, reviewed_context, self.request_turn
+                remove_turn_ids, remove_file_ids, reviewed_context, self.request_turn,
+                reviewed_turn_ids,
             )
         emit_agent_output(
             self.settings,
@@ -11018,6 +11104,7 @@ def run_agent_controller(
         remove_file_ids: list[int],
         reviewed_context: str,
         reviewed_turn: int,
+        reviewed_turn_ids: tuple[int, ...],
     ) -> tuple[list[int], list[int]]:
         if remove_file_ids:
             refresh_agent_file_contexts(
@@ -11034,6 +11121,7 @@ def run_agent_controller(
             file_expires_in_turns=file_expires_in_turns,
             pinned_paths=pinned_paths,
             pinned_turn_numbers=pinned_turn_numbers,
+            reviewed_turn_ids=reviewed_turn_ids,
         )
         settings.context = current_file_context()
         return removed_ids
@@ -11118,6 +11206,7 @@ def run_agent_controller(
                     context_assist.start_if_due(
                         assist_request.system_prompt, assist_request.user_prompt,
                         assist_request.tools, state.active_task,
+                        context_state=state,
                     )
                 prompt_assist.start_if_due(
                     assist_request.system_prompt, assist_request.user_prompt,

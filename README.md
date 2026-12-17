@@ -466,18 +466,6 @@ mce --base-url http://localhost:11434/v1 \
 - Logs, saved state, backups, and traces can contain sensitive content. Review them before sharing. Use `mcec --contain-help` and the argument reference below to check sandbox options and their scope.
 
 
-## Tested Providers
-
-| Provider | Model | Status |
-|----------|-------|--------|
-| OpenAI | GPT 6 Astra | ✅ |
-| Alibaba | Qwen 3.8 |  ✅ |
-| Oracle | GPT-OSS-120b | ✅ |
-| xAI | Grok 4.5  | ✅ |
-| AWS | GPT-OSS-120b | ✅ |
-| Ollama | Ornith 1.5 9b | ✅ |
-
-
 ## Notes
 
 - Large files are skipped automatically
@@ -692,112 +680,115 @@ All targets are **idempotent** – running them twice will simply refresh the ex
 
 ## Tests passed
 
-Last tested: `2026-11-12`
+Last tested: `2026-12-16`
 
 ```text
 TAP version 13
-1..101
+1..104
 ok 1 - prints the built-in configuration offline
 ok 2 - migrates legacy configuration into conf without overwriting conflicts
 ok 3 - resolves virtual built-in profiles and protects internal profiles
 ok 4 - rejects configuration editing without terminal interaction
 ok 5 - selects the working directory before loading relative task and context files
 ok 6 - schedules startup and per-turn backups and preserves multiple source trees
-ok 7 - repairs invalid configuration and rejects assignment batches atomically
-ok 8 - supports inherited profile overrides
-ok 9 - filters tree inputs without an API
-ok 10 - processes tree files through a local API
-ok 11 - combines shared tree prompts with wildcard, case-insensitive, and compound suffix selection
-ok 12 - retries transient tree failures and resumes completed or partially failed results without duplicate work
-ok 13 - creates, assigns, and removes prompt-library entries
-ok 14 - expands prompt-library references
-ok 15 - loads prompt and context files
-ok 16 - combines repeated prompts and rereads CLI and configured task files before each turn
-ok 17 - preserves original image bytes across task, patch, tree, and resumed requests
-ok 18 - lists state artifact types offline
-ok 19 - applies patches to multiple files and creates files
-ok 20 - inserts patches into empty files
-ok 21 - validates patches and preserves line endings
-ok 22 - reviews patches interactively without a suffix
-ok 23 - handles text and JSON responses from a local API
-ok 24 - handles streamed text and buffered reasoning responses
-ok 25 - streams text responses to an output file
-ok 26 - reconstructs streamed reasoning, replays cached context, and rejects incomplete streams
-ok 27 - enables text streaming from configuration
-ok 28 - preserves prompt placement and line-number overrides
-ok 29 - reports relative file paths without inventing them for external files or stdin
-ok 30 - separates system schema instructions from literal schema data
-ok 31 - handles custom JSON-schema responses
-ok 32 - validates and writes an API patch response
-ok 33 - creates API patch files without initial context
-ok 34 - records session patch artifacts and reapplies exported JSON
-ok 35 - applies deletion and replacement patch ranges
-ok 36 - rejects resumed sessions with changed files
-ok 37 - executes shell scripts and saves state offline
-ok 38 - handles shell follow-up commands and failures
-ok 39 - rejects invalid shell follow-ups while preserving accepted output and recording response errors
-ok 40 - separates shell execution timeouts from API timeouts
-ok 41 - totals shell and agent usage and costs once in stderr and session logs
-ok 42 - accepts compound token costs and rejects invalid costs before API requests
-ok 43 - traces shell and agent commands into distinct indexed state artifacts
-ok 44 - resumes completed shell sessions without an extra request
-ok 45 - writes and commits patch changes on a git branch
-ok 46 - merges and removes patch branches
-ok 47 - rejects invalid patch ranges, content types, endings, and duplicate paths
-ok 48 - accepts permissive replacement ranges and string content
-ok 49 - applies a saved session patch only once
-ok 50 - repairs JSON and controls explicit prompt caching
-ok 51 - validates response completion, refusals, and retryable response errors
-ok 52 - records failed requests without completing turns and resumes only completed work
-ok 53 - selects API keys securely from configuration, environment, and file descriptors
-ok 54 - bounds transient API attempts and does not retry permanent failures
-ok 55 - disables conflicting task modes for ask requests
-ok 56 - ignores standalone patch and shell options in agent mode
-ok 57 - revises the last shell command turn after session completion
-ok 58 - restricts shell address families and overrides inherited pagers
-ok 59 - isolates shell stdin and preserves non-UTF-8 output and exit statuses
-ok 60 - refreshes existing agent patch context and loads newly created files without redundant calls
-ok 61 - merges touching ranges, removes overlapping patch calls, accepts no-op patches, and ends batches last
-ok 62 - bounds loaded file content and expires missing files independently
-ok 63 - bounds automatic file refreshes and restores normal retention after file errors
-ok 64 - updates persistent agent tasks atomically at capacity
-ok 65 - retries invalid agent responses and rejects leading retention and unknown calls
-ok 66 - manages agent profiles and replays reasoning across worker delegation
-ok 67 - delegates named and default built-in worker profiles without executing their proposals
-ok 68 - reviews plans and preserves accepted, rejected, and saved state
-ok 69 - navigates patch revisions and applies the selected state turn
-ok 70 - resumes indexed and legacy shell output without executing commands again
-ok 71 - pins agent file context and extends unpinned context expiry
-ok 72 - restores selected agent history, tasks, file context, and remaining expiry
-ok 73 - resumes pending agent tool-call suffixes without requesting or executing completed work again
-ok 74 - restores failed agent request checkpoints without double-aging retained context
-ok 75 - redacts API keys in configuration output and session logs
-ok 76 - writes text and JSON output files without duplicating stdout
-ok 77 - estimates tokens and rejects oversized requests before API calls
-ok 78 - rejects invalid shell manifests before executing commands
-ok 79 - runs agent hooks per turn and omits failed output and stdin
-ok 80 - refreshes live file context per turn without overwriting saved snapshots
-ok 81 - preserves rejected tool proposals without applying patches or executing commands
-ok 82 - revises resumed patches with checksum verification explicitly skipped
-ok 83 - honors explicit automatic-agent patch suffixes without modifying source files
-ok 84 - rejects task-list overflow atomically and renumbers removal batches
-ok 85 - persists encrypted reasoning and replays it when resuming a task
-ok 86 - forks resumed session chains and respects inherited turn cutoffs
-ok 87 - distinguishes automatic, reviewed, rejected, and saved agent execution
-ok 88 - removes stale reviewed context by stable IDs while retaining changed files and newer outcomes
-ok 89 - clears stale summary guidance without compacting live context or generating a replacement
-ok 90 - uses native summary calls, compacts pinned context, and resumes without immediate redundant reviews
-ok 91 - refreshes expired summaries without compacting or double-aging live context
-ok 92 - tracks current, previous, and original prompts across independent reviews and resumed sessions
-ok 93 - retains deprecated option compatibility with explicit warnings
-ok 94 - builds default containment commands and preserves argument boundaries
-ok 95 - selects containment state, visibility, network, runtime, and shell modes
-ok 96 - resolves, quotes, deduplicates, and orders containment grants and bindings
-ok 97 - preserves mapped working directories and exposes explicit grant overrides
-ok 98 - forwards nested shell containment grants and respects argument separators
-ok 99 - grants requested backup directories and forwards them to nested containment
-ok 100 - grants and executes containment tracing without modifying dry-run destinations
-ok 101 - rejects invalid containment options and paths before execution
+ok 7 - keeps startup and per-turn backup snapshots distinct within one second
+ok 8 - repairs invalid configuration and rejects assignment batches atomically
+ok 9 - supports inherited profile overrides
+ok 10 - filters tree inputs without an API
+ok 11 - processes tree files through a local API
+ok 12 - combines shared tree prompts with wildcard, case-insensitive, and compound suffix selection
+ok 13 - retries transient tree failures and resumes completed or partially failed results without duplicate work
+ok 14 - creates, assigns, and removes prompt-library entries
+ok 15 - expands prompt-library references
+ok 16 - loads prompt and context files
+ok 17 - combines repeated prompts and rereads CLI and configured task files before each turn
+ok 18 - preserves original image bytes across task, patch, tree, and resumed requests
+ok 19 - lists state artifact types offline
+ok 20 - applies patches to multiple files and creates files
+ok 21 - inserts patches into empty files
+ok 22 - validates patches and preserves line endings
+ok 23 - reviews patches interactively without a suffix
+ok 24 - handles text and JSON responses from a local API
+ok 25 - handles streamed text and buffered reasoning responses
+ok 26 - streams text responses to an output file
+ok 27 - reconstructs streamed reasoning, replays cached context, and rejects incomplete streams
+ok 28 - enables text streaming from configuration
+ok 29 - preserves prompt placement and line-number overrides
+ok 30 - reports relative file paths without inventing them for external files or stdin
+ok 31 - separates system schema instructions from literal schema data
+ok 32 - handles custom JSON-schema responses
+ok 33 - validates and writes an API patch response
+ok 34 - creates API patch files without initial context
+ok 35 - records session patch artifacts and reapplies exported JSON
+ok 36 - applies deletion and replacement patch ranges
+ok 37 - rejects resumed sessions with changed files
+ok 38 - executes shell scripts and saves state offline
+ok 39 - handles shell follow-up commands and failures
+ok 40 - rejects invalid shell follow-ups while preserving accepted output and recording response errors
+ok 41 - separates shell execution timeouts from API timeouts
+ok 42 - totals shell and agent usage and costs once in stderr and session logs
+ok 43 - accepts compound token costs and rejects invalid costs before API requests
+ok 44 - traces shell and agent commands into distinct indexed state artifacts
+ok 45 - resumes completed shell sessions without an extra request
+ok 46 - writes and commits patch changes on a git branch
+ok 47 - merges and removes patch branches
+ok 48 - rejects invalid patch ranges, content types, endings, and duplicate paths
+ok 49 - accepts permissive replacement ranges and string content
+ok 50 - applies a saved session patch only once
+ok 51 - repairs JSON and controls explicit prompt caching
+ok 52 - validates response completion, refusals, and retryable response errors
+ok 53 - records failed requests without completing turns and resumes only completed work
+ok 54 - selects API keys securely from configuration, environment, and file descriptors
+ok 55 - bounds transient API attempts and does not retry permanent failures
+ok 56 - disables conflicting task modes for ask requests
+ok 57 - ignores standalone patch and shell options in agent mode
+ok 58 - revises the last shell command turn after session completion
+ok 59 - restricts shell address families and overrides inherited pagers
+ok 60 - isolates shell stdin and preserves non-UTF-8 output and exit statuses
+ok 61 - refreshes existing agent patch context and loads newly created files without redundant calls
+ok 62 - merges touching ranges, removes overlapping patch calls, accepts no-op patches, and ends batches last
+ok 63 - bounds loaded file content and expires missing files independently
+ok 64 - bounds automatic file refreshes and restores normal retention after file errors
+ok 65 - updates persistent agent tasks atomically at capacity
+ok 66 - retries invalid agent responses and rejects leading retention and unknown calls
+ok 67 - manages agent profiles and replays reasoning across worker delegation
+ok 68 - delegates named and default built-in worker profiles without executing their proposals
+ok 69 - reviews plans and preserves accepted, rejected, and saved state
+ok 70 - navigates patch revisions and applies the selected state turn
+ok 71 - resumes indexed and legacy shell output without executing commands again
+ok 72 - pins agent file context and extends unpinned context expiry
+ok 73 - restores selected agent request-checkpoint history, tasks, file context, and remaining expiry
+ok 74 - resumes latest pending agent tool-call suffixes without repeating completed work
+ok 75 - restarts explicit agent turns from request checkpoints without retaining discarded results
+ok 76 - restores failed agent requests with input reasoning and without double-aging retained context
+ok 77 - redacts API keys in configuration output and session logs
+ok 78 - writes text and JSON output files without duplicating stdout
+ok 79 - estimates tokens and rejects oversized requests before API calls
+ok 80 - rejects invalid shell manifests before executing commands
+ok 81 - runs agent hooks per turn and omits failed output and stdin
+ok 82 - refreshes live file context per turn without overwriting saved snapshots
+ok 83 - preserves rejected tool proposals without applying patches or executing commands
+ok 84 - revises resumed patches with checksum verification explicitly skipped
+ok 85 - honors explicit automatic-agent patch suffixes without modifying source files
+ok 86 - rejects task-list overflow atomically and renumbers removal batches
+ok 87 - persists encrypted reasoning and replays it when resuming a task
+ok 88 - forks resumed session chains at verbatim starting turns and respects inherited cutoffs
+ok 89 - distinguishes automatic, reviewed, rejected, and saved agent execution
+ok 90 - removes reviewed context by grouped controller IDs before the scheduled turn executes
+ok 91 - restores pending context reviews while retaining changed files, newer loads, and newer controller turns
+ok 92 - clears stale summary guidance without compacting live context or generating a replacement
+ok 93 - uses native summary calls, compacts pinned context, and resumes without immediate redundant reviews
+ok 94 - refreshes expired summaries without compacting or double-aging live context
+ok 95 - applies scheduled prompt reviews and preserves current, previous, and original prompts across resume
+ok 96 - retains deprecated option compatibility with explicit warnings
+ok 97 - builds default containment commands and preserves argument boundaries
+ok 98 - selects containment state, visibility, network, runtime, and shell modes
+ok 99 - resolves, quotes, deduplicates, and orders containment grants and bindings
+ok 100 - preserves mapped working directories and exposes explicit grant overrides
+ok 101 - forwards nested shell containment grants and respects argument separators
+ok 102 - grants requested backup directories and forwards them to nested containment
+ok 103 - grants and executes containment tracing without modifying dry-run destinations
+ok 104 - rejects invalid containment options and paths before execution
 ```
 
 
