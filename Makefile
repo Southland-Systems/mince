@@ -28,9 +28,8 @@ endif
 # $(1): virtualenv directory; $(2): optional privilege prefix.
 define install-mcelibs
 module_dir=$$($(2) "$(1)/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))'); \
-$(2) mkdir -p "$$module_dir"; \
-$(2) install -m 644 "lib/mcencurses.py" "$$module_dir/mcencurses.py"; \
-$(2) install -m 644 "lib/mcecore.py" "$$module_dir/mcecore.py"
+$(2) mkdir -p $$module_dir; \
+$(2) sh -c 'cd lib && for x in mce*.py; do install -m 644 $$x '$$module_dir'/$x; done'
 endef
 
 .PHONY: install-user uninstall-user update-user install-global uninstall-global update-global update help shell changelog
