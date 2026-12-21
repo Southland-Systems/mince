@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import shlex
@@ -11,6 +12,15 @@ import site
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from mceconfig import (
+    ensure_config_directory,
+    merged_config,
+    parse_config_value,
+    resolve_config_option,
+    resolve_profile_path,
+)
+from mcecore import APP_DIR
 
 
 WRITE_PATH_OPTIONS = (
@@ -80,8 +90,9 @@ def print_usage() -> None:
         "Run mce through a transient systemd user service. "
         "ProtectSystem makes the host filesystem read-only, PrivateTmp "
         "supplies private writable temporary directories, and only mce's "
-        "state directory, the --agent-backup directory when requested, "
-        "and explicitly granted paths remain writable.\n\n"
+        "state directory, the agent backup directories when enabled by the "
+        "selected profile or --agent-backup, and explicitly granted paths "
+        "remain writable.\n\n"
         "Containment options:\n"
         "  --contain-write-path PATH\n"
         "  -W PATH\n"
@@ -601,60 +612,81 @@ def path_is_below(path: Path, root: Path) -> bool:
     return True
 
 
-def resolve_agent_backup_directory(
+def resolve_agent_backup_directories(
     arguments: list[str],
     working_directory: Path,
-) -> Path | None:
-    backup_value: str | None = None
-    chdir_value: str | None = None
-    index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if argument == "--":
-            break
-        option = argument.partition("=")[0]
-        if option not in ("--agent-backup", "--chdir"):
-            index += 1
-            continue
-        _, value, index = _option_value(
-            argument, option, arguments, index,
-            const="" if option == "--agent-backup" else None,
-        )
-        if option == "--agent-backup":
-            backup_value = value
-        else:
-            chdir_value = value
-    if backup_value is None:
-        return None
+    *,
+    include_user_config: bool = True,
+) -> tuple[Path, ...]:
+    parser = argparse.ArgumentParser(
+        add_help=False, allow_abbrev=False, exit_on_error=False
+    )
+    parser.add_argument("-p", "--profile", metavar="NAME")
+    parser.add_argument("--chdir")
+    parser.add_argument("--agent-backup", nargs="*")
     try:
-        enabled = _on_off(backup_value or "on", "--agent-backup")
-    except ValueError:
-        backup_value = _require_nonempty(
-            "--agent-backup", backup_value.strip()
-        )
-    else:
-        if not enabled:
-            return None
-        backup_value = ""
+        args, _ = parser.parse_known_args(arguments)
+    except argparse.ArgumentError as exc:
+        raise ValueError(str(exc)) from exc
+
+    config = merged_config(
+        resolve_profile_path(
+            args.profile, include_user_config=include_user_config
+        ),
+        write_updates=False,
+        include_user_config=include_user_config,
+    )
+    backup_setting = parse_config_value(
+        "agent_backup",
+        resolve_config_option(args.agent_backup, config, "agent_backup"),
+    )
+    if backup_setting is None:
+        return ()
+    chdir_value = parse_config_value(
+        "chdir", resolve_config_option(args.chdir, config, "chdir")
+    )
     source_directory = resolve_working_directory(
         chdir_value or None, working_directory
     )
-    if backup_value:
-        grant = resolve_existing_grant(
-            backup_value, source_directory, "agent backup directory"
+    source_directories = tuple(
+        resolve_working_directory(value, source_directory)
+        for value in backup_setting[1:]
+    ) or (source_directory,)
+    backup_value = backup_setting[0] if backup_setting else ""
+    backup_directories = (
+        (absolute_path(backup_value, source_directory),)
+        if backup_value
+        else tuple(
+            source.parent / ".mce-agent-backup"
+            for source in source_directories
         )
-        if not grant.source.is_dir():
+    )
+    for backup_directory in backup_directories:
+        # Only automatically selected backup directories may be created.
+        if backup_value and not backup_directory.exists():
             raise ValueError(
-                f"agent backup path is not a directory: {backup_value}"
+                "agent backup directory does not exist: "
+                f"{backup_directory}"
             )
-        backup_directory = grant.destination
-    else:
-        backup_directory = source_directory.parent / ".mce-agent-backup"
-    if path_is_below(backup_directory.resolve(), source_directory):
-        raise ValueError(
-            "agent backup directory must be outside the working directory"
-        )
-    return backup_directory
+        if backup_directory.exists() and not backup_directory.is_dir():
+            raise ValueError(
+                f"agent backup path is not a directory: {backup_directory}"
+            )
+        resolved_directory = backup_directory.resolve()
+        if any(
+            path_is_below(resolved_directory, source)
+            for source in source_directories
+        ):
+            source_description = (
+                "working directory"
+                if source_directories == (source_directory,)
+                else "source directories"
+            )
+            raise ValueError(
+                "agent backup directory must be outside the "
+                f"{source_description}: {backup_directory}"
+            )
+    return tuple(dict.fromkeys(backup_directories))
 
 
 def path_needs_visibility_binding(
@@ -847,13 +879,31 @@ def main() -> int:
         working_directory = resolve_working_directory(
             options.working_directory, invocation_directory
         )
-        if not options.use_shell:
-            backup_directory = resolve_agent_backup_directory(
-                mince_arguments, working_directory
+        # Configuration initialization must not create missing read-only
+        # state as a side effect of resolving backup settings.
+        state_destination = absolute_path(
+            str(APP_DIR), working_directory
+        )
+        if (
+            options.state_mode == "read-only"
+            and not state_destination.is_dir()
+        ):
+            raise ValueError(
+                "read-only Mince state directory does not exist: "
+                f"{state_destination}"
             )
-            if backup_directory is not None:
+        if not options.use_shell:
+            if options.state_mode == "persistent":
+                ensure_config_directory()
+            for backup_directory in resolve_agent_backup_directories(
+                mince_arguments,
+                working_directory,
+                include_user_config=options.state_mode != "ephemeral",
+            ):
                 backup_directory.resolve().mkdir(parents=True, exist_ok=True)
                 options.write_paths.append(str(backup_directory))
+        # Preserve user spelling for nested containment. Outer grants are
+        # resolved independently against the selected working directory.
         command_arguments, runtime_grants = resolve_contained_command(
             options, mince_arguments, invocation_directory
         )
@@ -919,21 +969,11 @@ def main() -> int:
                 )
             )
 
-        state_destination = absolute_path(
-            str(Path.home() / ".local" / "state" / "mince"),
-            working_directory,
-        )
-        if options.state_mode == "read-only":
-            if not state_destination.is_dir():
-                raise ValueError(
-                    "read-only Mince state directory does not exist: "
-                    f"{state_destination}"
-                )
-        else:
+        if options.state_mode != "read-only":
             state_destination.mkdir(parents=True, exist_ok=True)
             if not state_destination.is_dir():
                 raise ValueError(
-                    f"Mince state path is not a directory: "
+                    "Mince state path is not a directory: "
                     f"{state_destination}"
                 )
         state_grant = PathGrant(

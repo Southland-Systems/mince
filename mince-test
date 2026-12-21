@@ -7065,13 +7065,16 @@ class OfflineTests:
                 failed.returncode == 2 and diagnostic in failed.stderr,
                 "invalid SHELL was accepted by the containment wrapper",
             )
+        missing_home = self.root / "missing-contain-home"
         failed = self.run(
             "--contain-state", "read-only", "--contain-dry-run",
             executable="mince-contain", cwd=self.work, check=False,
-            environment_updates={"HOME": str(self.root / "missing-contain-home")},
+            environment_updates={"HOME": str(missing_home)},
         )
         require(
-            failed.returncode == 2 and "read-only Mince state directory does not exist" in failed.stderr,
+            failed.returncode == 2
+            and "read-only Mince state directory does not exist" in failed.stderr
+            and not missing_home.exists(),
             "read-only containment state was silently created",
         )
         isolated_bin = self.root / "no-systemd-bin"
@@ -7535,7 +7538,8 @@ class OfflineTests:
                 executable="mince-contain", check=False,
             )
             require(
-                failed.returncode == 2 and failed.stdout == "" and diagnostic in failed.stderr,
+                failed.returncode == 2 and failed.stdout == ""
+                and diagnostic in failed.stderr and not missing.exists(),
                 "containment accepted an invalid or recursive backup destination",
             )
         command = self.contain_command(

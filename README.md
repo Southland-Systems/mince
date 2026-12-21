@@ -680,7 +680,7 @@ All targets are **idempotent** – running them twice will simply refresh the ex
 
 ## Tests passed
 
-Last tested: `2026-12-16`
+Last tested: `2026-12-21`
 
 ```text
 TAP version 13
@@ -811,6 +811,10 @@ Token estimation and actual input token usage may vary greatly model depending, 
 **Command line arguments may clash**
 
 Mixing combinations of command line arguments may lead to untested behaviour.
+
+**`mcec` container maps `root` user to `nobody`**
+
+`systemd-run` performs this mapping and requires root access to solve properly.  Alternative containment methods may be added in the future.
 
 **Reporting Issues**
 

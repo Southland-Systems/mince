@@ -7,31 +7,20 @@ An assistant for turning local files into useful answers.
 
 from __future__ import annotations
 
-import os
-import signal
-import errno
-import socket
 import argparse
 import base64
-import getpass
 import json
 import mimetypes
 import sys
 import time
 import re
-import shlex
-import subprocess
 import shutil
 from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
-import fnmatch
-import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import random, string
-import dbm
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import pydoc
 
@@ -46,26 +35,22 @@ from openai import (
     UnprocessableEntityError,
 )
 
-from mcencurses import Field, FormScreen, Terminal
 from mceagent import (
+    build_agent_request_prompts,
+    estimate_agent_request_tokens,
+    load_reused_session_agent_history,
+    run_agent_mode,
+)
+from mceagent_spec import (
     AGENT_STATE_TURN_ARTIFACTS,
-    BUILTIN_AGENT_CONFIG_PROFILE,
-    DEFAULT_AGENT_CONFIG,
     DEFAULT_AGENT_CONTEXT_EXPIRES,
-    DEFAULT_AGENT_SYSTEM_PROMPT,
     STATE_META_TASK_LIST_ARTIFACT,
     STATE_RESUMABLE_AGENT_TURN_ARTIFACTS,
     AgentBackup,
-    AgentProfile,
     AgentServices,
     ReusedAgentHistory,
-    add_agent_arguments,
-    add_agent_profile_arguments,
-    agent_config_assignment_parsers,
-    agent_config_parsers,
     agent_expires_in_turns_schema,
-    build_agent_request_prompts,
-    estimate_agent_request_tokens,
+    agent_profile_type_choices,
     handle_agent_profile_edit,
     handle_agent_profile_list,
     handle_agent_profile_print_json,
@@ -74,87 +59,89 @@ from mceagent import (
     handle_agent_profile_type,
     handle_agent_tool_list,
     load_agent_assist_settings,
-    load_reused_session_agent_history,
-    normalize_agent_context_expires,
     prepare_agent_run_settings,
     resolve_agent_profiles,
-    run_agent_mode,
     validate_agent_options,
     warn_agent_options,
 )
+from mceconfig import (
+    CONFIG_VALUE_CHOICES,
+    DEFAULT_CONFIG,
+    TaskFilePrompt,
+    build_request_prompts,
+    change_working_directory,
+    edit_tool_revision_task,
+    ensure_config_directory,
+    ensure_config_exists,
+    estimate_request_tokens,
+    expand_prompt_names,
+    format_log_settings,
+    format_request_text,
+    handle_config_action,
+    handle_profile_action,
+    join_prompt_sections,
+    load_json_schema,
+    load_secondary_profile,
+    merged_config,
+    model_settings_from_config,
+    parse_boolean,
+    parse_config_value,
+    parse_retry_count,
+    read_prompt_arguments,
+    read_prompt_files,
+    resolve_api_key,
+    resolve_bool_option,
+    resolve_config_option,
+    resolve_profile_path,
+    resolve_runtime_config,
+    resolve_system_prompts,
+    validate_config_options,
+    warn_config_options,
+)
 from mcecore import (
+    API_RETRY_MAX_DELAY_SECONDS,
     APP_DIR,
-    DEFAULT_RETRY_COUNT,
     FILE_CONTEXT_TOKEN_LIMIT_ERROR,
-    SHELL_COMMAND_SCHEMA,
-    SHELL_FOLLOWUP_SCHEMA,
-    SHELL_PAGER_ENVIRONMENT,
     STATE_DIR,
     STATE_RESUME_SESSION_ARTIFACT,
     STATE_RESUME_SESSION_TURN_ARTIFACT,
     STATE_SESSION_ARTIFACT,
-    ConfigStore,
-    ConfigValues,
     CumulativeStats,
     ModelRequestSettings,
     ModelResponseError,
     ModelSettings,
-    ProfilePrompts,
-    PromptStore,
-    ShellStep,
-    TaskFilePrompt,
     _load_reused_session_turn_artifacts,
     append_session_log,
     append_state_response_error,
-    build_request_prompts,
-    coerce_bool,
     complete_state_turn,
     edit_text,
     emit_stats as _emit_stats,
-    estimate_request_tokens,
     file_context_id,
     file_context_relative_path_attribute,
-    format_config_value,
     format_context_entry,
     format_exception_message,
-    format_request_text,
+    format_model_response_log,
     format_response_cost_line,
-    format_shell_commands,
+    format_response_output,
     is_completed_encrypted_reasoning_item,
     is_integer,
     iter_completed_state_turn_directories as _iter_completed_state_turn_directories,
-    join_prompt_sections,
     last_completed_state_turn as _last_completed_state_turn,
-    limit_shell_output_for_context,
     load_reused_session_files,
     load_reused_session_task,
     load_state_reasoning_items,
+    log_api_request_event,
     model_response_error,
     next_state_turn_index,
     number_lines,
-    parse_bool as parse_boolean,
-    parse_bool_or_string,
-    parse_config_files,
-    parse_config_integer,
-    parse_filename_suffix,
     parse_json_response,
-    parse_object_setting,
-    parse_optional_float_range,
-    parse_retry_count,
     parse_session_turn,
-    parse_shell_response,
-    parse_string,
-    parse_token_cost,
     pretty_json,
     quote_tag_attribute,
     read_file,
-    read_first_present_state_artifact,
-    read_json_document,
-    read_optional_state_artifact,
-    read_prompt_files,
+    read_files_list,
     read_state_artifact,
     resolve_context_file_paths,
-    resolve_optional_string_setting,
     response_cost_amounts,
     response_field,
     response_log_text,
@@ -162,22 +149,17 @@ from mcecore import (
     response_text_parts,
     response_token_usage,
     start_state_turn,
-    state_session_chain,
     state_turn_artifact_paths as _state_turn_artifact_paths,
     state_turn_directories,
     state_turn_directory,
     token_encoding_for_model,
     usage_to_dict,
     validate_model_response,
-    validate_profile_name,
     validate_session_name,
     verify_reused_session_files,
     write_state_artifact,
-    write_state_reasoning_items,
 )
 from mcepatch import (
-    DEFAULT_PATCH_SUFFIX,
-    DEFAULT_PATCH_SYSTEM_PROMPT,
     PATCH_BRANCH_DEFAULT_NAME,
     PATCH_MANIFEST_SCHEMA,
     PATCH_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
@@ -190,6 +172,31 @@ from mcepatch import (
     git_repository_root,
     handle_patch_branch_action,
     resolve_patch_suffix,
+)
+from mceshell import (
+    SHELL_COMMAND_SCHEMA,
+    SHELL_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
+    SHELL_STATE_TURN_ARTIFACTS,
+    ReusedShellTurn,
+    ShellServices,
+    disable_shell_options,
+    execute_shell_commands,
+    handle_shell_session_print_json,
+    load_reused_shell_session,
+    review_shell_commands,
+    run_shell_mode,
+    validate_shell_options,
+)
+from mcetree import (
+    TreeServices,
+    disable_tree_options,
+    handle_tree_show_only,
+    handle_tree_view,
+    read_tree_task,
+    run_tree_mode,
+    tree_mode_requested,
+    validate_tree_mode_options,
+    validate_tree_options,
 )
 
 VERBOSE = 1
@@ -212,16 +219,6 @@ def write_output_file(text: str, append: bool = False) -> None:
         OUTPUT_FILE.write("\n\n")
     OUTPUT_FILE.write(text)
     OUTPUT_FILE.flush()
-
-
-def format_response_output(
-    response_text: str,
-    reasoning: str,
-    print_reasoning: bool,
-) -> str:
-    if print_reasoning:
-        return f"<think>\n{reasoning}\n</think>\n\n{response_text}"
-    return response_text
 
 
 def emit_response_output(
@@ -272,324 +269,6 @@ def page_or_print(text: str) -> None:
         pydoc.pager(text)
 
 
-CONFIG_DIR = APP_DIR / "conf"
-DEFAULT_CONFIG_FILE = CONFIG_DIR / "config.json"
-CONFIG_FILE = DEFAULT_CONFIG_FILE
-
-DEFAULT_SYSTEM_PROMPT = "You are a concise and technically accurate software engineering assistant."
-DEFAULT_LINENUM_SYSTEM_PROMPT = "Remove the line number and single space from the start of each line when using file context from `<files>`."
-DEFAULT_PLAN_SYSTEM_PROMPT = "Create a clear, self-contained AI prompt for the next step and design it only for the provided context and task. Return only the prompt, without commentary or code fences."
-DEFAULT_SHELL_SYSTEM_PROMPT = (
-    "Generate safe, necessary shell commands for the task. Return commands "
-    "using the shell command JSON Schema. Each command has a command string "
-    "and a concise, non-empty reason describing why it is needed. Use a lines "
-    "array only when the command needs standard input; its entries are sent in "
-    "order. Commands are reviewed before execution. After command output, use "
-    "action=commands for more work or action=session_end with an empty commands "
-    "array and a non-empty reason that completes the session."
-)
-DEFAULT_PROMPT_LIBRARY_ENTRIES: dict[str, str] = {
-    "mce_system": DEFAULT_SYSTEM_PROMPT,
-    "mce_linenum": DEFAULT_LINENUM_SYSTEM_PROMPT,
-    "mce_patch": DEFAULT_PATCH_SYSTEM_PROMPT,
-    "mce_plan": DEFAULT_PLAN_SYSTEM_PROMPT,
-    "mce_shell": DEFAULT_SHELL_SYSTEM_PROMPT,
-    "mce_agent": DEFAULT_AGENT_SYSTEM_PROMPT,
-}
-DEFAULT_PROMPT_LIBRARY_REFERENCES: dict[str, str] = {
-    "system_prompt": "./mce_system.md",
-    "linenum_system_prompt": "./mce_linenum.md",
-    "patch_system_prompt": "./mce_patch.md",
-    "plan_system_prompt": "./mce_plan.md",
-    "shell_system_prompt": "./mce_shell.md",
-    "agent_system_prompt": "./mce_agent.md",
-}
-PROMPT_TYPE_ALIASES: dict[str, str] = {
-    "system": "system_prompt",
-    "linenum": "linenum_system_prompt",
-    "patch": "patch_system_prompt",
-    "plan": "plan_system_prompt",
-    "shell": "shell_system_prompt",
-    "agent": "agent_system_prompt",
-}
-PROMPT_CONFIG_KEYS = tuple(dict.fromkeys(PROMPT_TYPE_ALIASES.values()))
-PROMPT_LIBRARY_ALIASES: dict[str, str] = {
-    alias: Path(DEFAULT_PROMPT_LIBRARY_REFERENCES[config_key]).stem
-    for alias, config_key in PROMPT_TYPE_ALIASES.items()
-}
-
-DEFAULT_CONFIG: dict[str, Any] = {
-    "model": "gpt-6-luna",
-    "api_key": "",
-    "base_url": "https://api.openai.com/v1",
-    "proxy_server": "",
-    "meta_organization": "",
-    "meta_project": "",
-    "service_tier": "off",
-    "explicit_prompt_cache": "off",
-    "safety_identifier": "",
-    "system_prompt": "@system",
-    "linenum_system_prompt": "@linenum",
-    "patch_system_prompt": "@patch",
-    "plan_system_prompt": "@plan",
-    "shell_system_prompt": "@shell",
-    "agent_system_prompt": "@agent",
-    "line_numbers": "on",
-    "prompt_expansion": "off",
-    **DEFAULT_AGENT_CONFIG,
-    "shell": "off",
-    "shell_trace": "off",
-    "shell_networking": "off",
-    "shell_timeout": 0,
-    "plan": "off",
-    "patch": "off",
-    "patch_review": "off",
-    "patch_branch": "off",
-    "patch_suffix": DEFAULT_PATCH_SUFFIX,
-    "quiet": "off",
-    "temperature": "off",
-    "top_p": "off",
-    "reasoning": "medium",
-    "reasoning_mode": "standard",
-    "print_reasoning": "off",
-    "token_limit": 65534,
-    "max_output_tokens": 65534,
-    "token_cost": "0.10 0.50",
-    "max_file_size_kb": 512,
-    "chdir": "",
-    "files": "",
-    "task_files": "",
-    "images": "",
-    "response_format": "text",
-    "response_json_repair": "off",
-    "stream": "off",
-    "response_verbosity": "off",
-    "llm_timeout": 300,
-    "retry": DEFAULT_RETRY_COUNT,
-    "extra_body": "",
-    "log": "on",
-    "api_log": "on",
-}
-
-CONFIG_BOOLEAN_KEYS = (
-    "explicit_prompt_cache", "line_numbers", "prompt_expansion",
-    "plan", "agent", "shell", "shell_trace", "shell_networking",
-    "patch", "patch_review", "quiet", "print_reasoning",
-    "response_json_repair", "stream", "log", "api_log",
-)
-CONFIG_VALUE_CHOICES: dict[str, tuple[str, ...]] = {
-    "service_tier": ("off", "auto", "default", "flex", "scale", "priority"),
-    "reasoning": (
-        "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
-    ),
-    "reasoning_mode": ("standard", "pro"),
-    "response_format": ("text", "json", "schema"),
-    "response_verbosity": ("low", "medium", "high", "off"),
-}
-
-INHERIT_PROFILE_CONFIG_KEY = "_inherit_profile"
-
-BUILTIN_CONFIG_PROFILES: dict[str, dict[str, Any]] = {
-    f"mce_{name}": {
-        INHERIT_PROFILE_CONFIG_KEY: "config",
-        **settings,
-    }
-    for name, settings in {
-        "ask": {
-            "explicit_prompt_cache": "on",
-            "system_prompt": "",
-            "line_numbers": "off",
-            "stream": "on",
-            "quiet": "on",
-            "prompt_expansion": "on",
-        },
-        "task": {
-            "explicit_prompt_cache": "on",
-            "stream": "on",
-            "quiet": "on",
-            "prompt_expansion": "on",
-        },
-        "tree": {
-            "explicit_prompt_cache": "on",
-            "prompt_expansion": "on",
-        },
-        "patch": {
-            "explicit_prompt_cache": "on",
-            "patch": "on",
-            "patch_review": "on",
-            "llm_timeout": 1800,
-            "prompt_expansion": "on",
-        },
-        "planpatch": {
-            "explicit_prompt_cache": "on",
-            "plan": "on",
-            "patch": "on",
-            "patch_review": "on",
-            "llm_timeout": 1800,
-            "prompt_expansion": "on",
-        },
-        "shell": {
-            "explicit_prompt_cache": "on",
-            "shell": "on",
-            "shell_timeout": 300,
-            "prompt_expansion": "on",
-        },
-        "plantask": {
-            "explicit_prompt_cache": "on",
-            "plan": "on",
-            "stream": "on",
-            "quiet": "on",
-            "prompt_expansion": "on",
-        },
-        "agent": BUILTIN_AGENT_CONFIG_PROFILE,
-    }.items()
-}
-BUILTIN_CONFIG_PROFILE_ALIASES: dict[str, str] = {
-    name.removeprefix("mce_"): name
-    for name in BUILTIN_CONFIG_PROFILES
-}
-
-DEPRECATED_CONFIG_KEYS: dict[str, str | None] = {
-    "openai_base_url": "base_url",
-    "openai_proxy": "proxy_server",
-    "openai_organization": "meta_organization",
-    "openai_project": "meta_project",
-    "openai_service_tier": "service_tier",
-    "openai_reasoning": "reasoning",
-    "openai_extra_body": "extra_body",
-    "contain_networking": "shell_networking",
-    "system_prompt_with_task": None,
-    "patch_save": None,
-}
-
-
-
-
-# -------------------------------------------------------------------
-# Config
-# -------------------------------------------------------------------
-
-
-
-def report_core_warning(message: str) -> None:
-    print(f"WARNING: {message}", file=sys.stderr)
-
-
-CONFIG_VALUES = ConfigValues(
-    DEFAULT_CONFIG,
-    boolean_keys=CONFIG_BOOLEAN_KEYS,
-    choices=CONFIG_VALUE_CHOICES,
-    none_values={
-        **{name: DEFAULT_CONFIG[name] for name in PROMPT_CONFIG_KEYS},
-        "reasoning": "off",
-        **{
-            name: ""
-            for name in (
-                "api_key", "proxy_server", "meta_organization",
-                "meta_project", "safety_identifier", "patch_suffix",
-            )
-        },
-    },
-    parsers={
-        "patch_branch": lambda value: resolve_optional_string_setting(
-            value, "patch_branch"
-        ),
-        **agent_config_parsers(
-            lambda name, value: parse_config_value(name, value)
-        ),
-        "temperature": lambda value: parse_optional_float_range(value, 2.0),
-        "top_p": lambda value: parse_optional_float_range(value, 1.0),
-        "token_cost": parse_token_cost,
-        **{
-            name: parse_config_files
-            for name in ("files", "task_files", "images")
-        },
-        "extra_body": parse_object_setting,
-        **{
-            name: partial(parse_config_integer, positive=True)
-            for name in ("token_limit", "max_output_tokens", "llm_timeout")
-        },
-        **{
-            name: partial(parse_string, strip=True, nonempty=True)
-            for name in ("model", "base_url")
-        },
-        **{
-            name: partial(parse_string, strip=True)
-            for name in ("proxy_server", "meta_organization", "meta_project")
-        },
-        "chdir": partial(parse_string, allow_null=False),
-        "patch_suffix": parse_filename_suffix,
-    },
-)
-parse_config_value = CONFIG_VALUES.parse_value
-parse_config_values = CONFIG_VALUES.parse_values
-
-CONFIG_STORE = ConfigStore(
-    CONFIG_DIR,
-    CONFIG_VALUES,
-    inherit_key=INHERIT_PROFILE_CONFIG_KEY,
-    builtin_profiles=BUILTIN_CONFIG_PROFILES,
-    profile_aliases=BUILTIN_CONFIG_PROFILE_ALIASES,
-    deprecated_keys=DEPRECATED_CONFIG_KEYS,
-    read_only_prefixes=("mce_",),
-    legacy_directory=APP_DIR,
-    assignment_parsers={
-        "patch_branch": lambda value: parse_bool_or_string(value, "patch_branch"),
-        **agent_config_assignment_parsers(CONFIG_VALUES.parse_value),
-        "retry": parse_retry_count,
-    },
-    managed_assignment_keys={
-        INHERIT_PROFILE_CONFIG_KEY: (
-            f"{INHERIT_PROFILE_CONFIG_KEY} is managed by --inherit-profile"
-        ),
-    },
-    warning_handler=report_core_warning,
-)
-PROMPTS = PromptStore(
-    APP_DIR / "prompts",
-    defaults=DEFAULT_PROMPT_LIBRARY_ENTRIES,
-    aliases=PROMPT_LIBRARY_ALIASES,
-    warning_handler=report_core_warning,
-)
-PROFILE_PROMPTS = ProfilePrompts(
-    CONFIG_STORE,
-    PROMPTS,
-    prompt_types=PROMPT_TYPE_ALIASES,
-    default_references=DEFAULT_PROMPT_LIBRARY_REFERENCES,
-)
-
-get_profile_path = CONFIG_STORE.profile_path
-config_document_exists = CONFIG_STORE.document_exists
-ensure_writable_config_path = CONFIG_STORE.ensure_writable
-ensure_config_directory = CONFIG_STORE.ensure_directory
-read_config_document = CONFIG_STORE.read_document
-inherited_config_names = CONFIG_STORE.inherited_names
-get_default_config_value = CONFIG_VALUES.default_value
-parse_config_assignment = CONFIG_STORE.parse_assignment
-expand_prompt_names = PROMPTS.expand
-
-
-def merged_config(
-    config_path: Path | None = None,
-    *,
-    write_updates: bool = True,
-) -> dict[str, Any]:
-    path = CONFIG_FILE if config_path is None else config_path
-    try:
-        return CONFIG_STORE.merged(path, write_updates=write_updates)
-    except Exception as exc:
-        print(f"ERROR: Failed to parse config: {path} ({exc})", file=sys.stderr)
-        raise SystemExit(1)
-
-
-def ensure_config_exists() -> None:
-    ensure_config_directory()
-    PROMPTS.seed_defaults()
-    CONFIG_STORE.ensure_exists(CONFIG_FILE)
-
-
-
-
 STATE_SESSION_ARTIFACTS = (
     STATE_SESSION_ARTIFACT,
     STATE_META_TASK_LIST_ARTIFACT,
@@ -606,13 +285,11 @@ STATE_TURN_ARTIFACTS = (
     "response",
     "response_error",
     *PATCH_STATE_TURN_ARTIFACTS,
-    "response_shell_output",
-    "response_shell_trace",
+    *SHELL_STATE_TURN_ARTIFACTS,
 )
 STATE_INDEXED_TURN_ARTIFACT_PATTERNS: dict[str, str] = {
     **PATCH_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
-    "response_shell_output": r"response_shell_output_[0-9]+",
-    "response_shell_trace": r"response_shell_trace_[0-9]+_[0-9]+",
+    **SHELL_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
 }
 STATE_ARTIFACT_TYPES = (
     *STATE_SESSION_ARTIFACTS,
@@ -726,564 +403,17 @@ def handle_state_print_json(values: list[str]) -> int:
         return 1
     return 0
 
-def handle_shell_session_print_json(
-    values: list[str],
-    response_json_repair: bool = False,
-) -> int:
-    try:
-        if len(values) not in (1, 2):
-            raise ValueError(
-                '--shell-session-print-json requires SESSION and optional TURN'
-            )
-        session_name = validate_session_name(values[0])
-        requested_turn = (
-            parse_session_turn(values[1], '--shell-session-print-json')
-            if len(values) == 2
-            else None
-        )
-        state_session_dir = STATE_DIR / session_name
-        turn_dir = last_completed_state_turn(
-            state_session_dir,
-            requested_turn,
-        )
-        response = read_state_artifact(turn_dir / 'response')
-        response_json = parse_json_response(response, response_json_repair)
-        if not isinstance(response_json, dict):
-            raise ValueError('shell session response must be a JSON object')
-        print(json.dumps(response_json, indent=2, ensure_ascii=False))
-    except Exception as exc:
-        print(
-            f'ERROR: Failed to print shell session JSON: {exc}',
-            file=sys.stderr,
-        )
-        return 1
-    return 0
 
-
-
-
-@dataclass(frozen=True)
-class ReusedShellTurn:
-    turn_dir: Path
-    task: str
-    response: str
-    reasoning: str
-    shell_output: str | None
-
-
-def load_reused_session_shell_turn(
-    state_session_dir: Path,
-    turn: int | None = None,
-) -> ReusedShellTurn:
-    turn_dir, artifacts = _load_reused_session_turn_artifacts(
-        state_session_dir,
-        turn,
-        ("request_task", "response"),
-        "completed shell turn has no request_task or response",
-    )
-    artifact = read_first_present_state_artifact((
-        turn_dir / "response_shell_output_0",
-        turn_dir / "response_shell_output",
-    ))
-    return ReusedShellTurn(
-        turn_dir=turn_dir,
-        task=artifacts["request_task"],
-        response=artifacts["response"],
-        reasoning=read_optional_state_artifact(
-            turn_dir / "response_reasoning"
-        ) or "",
-        shell_output=artifact[1] if artifact is not None else None,
-    )
-
-
-def load_reused_session_shell_command_turn(
-    state_session_dir: Path,
-    turn: int | None = None,
-    response_json_repair: bool = False,
-) -> ReusedShellTurn:
-    selected_turn_dir = last_completed_state_turn(
-        state_session_dir,
-        turn,
-    )
-    candidate_turns = iter_completed_state_turn_directories(
-        state_session_dir,
-        int(selected_turn_dir.name),
-        reverse=True,
-    )
-
-    for candidate_turn, _ in candidate_turns:
-        try:
-            shell_turn = load_reused_session_shell_turn(
-                state_session_dir,
-                candidate_turn,
-            )
-            commands, _ = parse_shell_response(
-                shell_turn.response, response_json_repair, followup=None
-            )
-        except ValueError:
-            continue
-        if commands:
-            return shell_turn
-
-    raise ValueError(
-        "completed shell session has no reusable command turn: "
-        f"{state_session_dir}"
-    )
-
-
-
-
-def handle_prompt_edit(values: list[str]) -> int:
-    name = values[0]
-    try:
-        prompt_path = PROMPTS.path(name)
-        if len(values) > 1:
-            edited_text = " ".join(values[1:]).strip()
-        else:
-            initial_text = PROMPTS.read(name) if prompt_path.exists() else ""
-            edited_text = edit_text(initial_text, suffix=".md")
-        prompt_path = PROMPTS.write(name, edited_text)
-    except Exception as exc:
-        print(f"ERROR: Failed to edit prompt: {exc}", file=sys.stderr)
-        return 1
-    print(f"prompt_file={prompt_path}")
-    return 0
-
-
-def handle_prompt_print(
-    names: list[str] | str | None = None,
-    json_output: bool = False,
- ) -> int:
-    if isinstance(names, str):
-        names = [names]
-    try:
-        entries = PROMPTS.entries(names)
-        if json_output:
-            prompt_structure = {path.stem: text for path, text in entries}
-            print(json.dumps(prompt_structure, indent=2, ensure_ascii=False))
-        elif names:
-            for _, text in entries:
-                sys.stdout.write(text)
-        else:
-            sections = [f"[{path.stem}]\n{text}" for path, text in entries]
-            prompt_text = "\n\n".join(sections)
-            page_or_print(prompt_text + ("\n" if prompt_text else ""))
-    except Exception as exc:
-        print(f"ERROR: Failed to print prompt: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def handle_prompt_assign(
-    values: list[str],
-    profile: str,
-    assignment_mode: str = "prepend",
-) -> int:
-    name, prompt_type = values
-    try:
-        prompt_path, profile, config_key = PROFILE_PROMPTS.assign(
-            name, prompt_type, profile, assignment_mode
-        )
-    except Exception as exc:
-        print(f"ERROR: Failed to assign prompt: {exc}", file=sys.stderr)
-        return 1
-    print(f"prompt_assigned={prompt_path} profile={profile} type={config_key}")
-    return 0
-
-
-def handle_prompt_unassign(
-    values: list[str],
-    profile: str,
-) -> int:
-    if len(values) not in (1, 2):
-        print(
-            "ERROR: --prompt-unassign requires NAME and optional TYPE",
-            file=sys.stderr,
-        )
-        return 1
-    try:
-        prompt_path, profile, keys = PROFILE_PROMPTS.unassign(
-            values[0], profile, values[1] if len(values) == 2 else None
-        )
-    except Exception as exc:
-        print(f"ERROR: Failed to unassign prompt: {exc}", file=sys.stderr)
-        return 1
-    print(
-        f"prompt_unassigned={prompt_path} profile={profile}"
-        + (f" type={keys[0]}" if len(keys) == 1 else "")
-    )
-    return 0
-
-
-def handle_prompt_remove(name: str) -> int:
-    try:
-        prompt_path = PROFILE_PROMPTS.remove(name)
-    except Exception as exc:
-        print(f"ERROR: Failed to remove prompt: {exc}", file=sys.stderr)
-        return 1
-    print(f"prompt_removed={prompt_path}")
-    return 0
-
-
-def handle_prompt_reset_default(prompt_types: str = "") -> int:
-    try:
-        selected_config_keys = PROFILE_PROMPTS.default_keys(prompt_types)
-        if not NONINTERACTIVE:
-            reset_target = (
-                "all default system prompt library entries"
-                if not prompt_types
-                else (
-                    "default system prompt types "
-                    + ", ".join(
-                        prompt_type
-                        for prompt_type, config_key in PROMPT_TYPE_ALIASES.items()
-                        if config_key in selected_config_keys
-                    )
-                )
-            )
-            while True:
-                choice = input(f"Reset {reset_target}? [y/n]: ").strip().lower()
-                if choice in ("y", "yes"):
-                    break
-                if choice in ("n", "no"):
-                    print("Aborted.")
-                    return 0
-                print("Please answer y or n.")
-        PROFILE_PROMPTS.reset_defaults(selected_config_keys)
-    except Exception as exc:
-        print(
-            f"ERROR: Failed to reset default prompts: {exc}",
-            file=sys.stderr,
-        )
-        return 1
-    return 0
-
-
-def handle_prompt_list() -> int:
-    try:
-        assignments = PROFILE_PROMPTS.assignments()
-    except Exception as exc:
-        print(f"ERROR: Failed to list prompts: {exc}", file=sys.stderr)
-        return 1
-    for prompt_path, profiles in assignments:
-        output = prompt_path.stem
-        if profiles:
-            output += f" {' '.join(profiles)}"
-        print(output)
-    return 0
-
-
-
-
-def mask_api_key(value: Any) -> str:
-    key = "" if value is None else str(value)
-    if not key:
-        return ""
-    if len(key) > 8:
-        return f"{key[:4]}{'*' * (len(key) - 8)}{key[-4:]}"
-    return "*" * len(key)
-
-def format_config_line(
-    config_name: str,
-    value: Any,
-    inherited: bool = False,
- ) -> str:
-    output_value = (
-        mask_api_key(value)
-        if config_name == "api_key"
-        else format_config_value(value)
-    )
-    prefix = "^" if inherited else ""
-    return f"{prefix}{config_name}={output_value}"
-
-
-def format_log_settings(
-    config: dict[str, Any],
-    args: argparse.Namespace,
-) -> str:
-    logged_config = config.copy()
-    if "api_key" in logged_config:
-        logged_config["api_key"] = mask_api_key(
-            logged_config["api_key"]
-        )
-    return (
-        "<settings>\n"
-        f"<configuration path={quote_tag_attribute(CONFIG_FILE)}>\n"
-        f"{json.dumps(logged_config, separators=(', ', ': '), ensure_ascii=False, default=str)}\n"
-        "</configuration>\n"
-        "<arguments>\n"
-        f"{json.dumps(vars(args), separators=(', ', ': '), ensure_ascii=False, default=str)}\n"
-        "</arguments>\n"
-        "</settings>\n"
-    )
-
-
-def init_config_interactive() -> None:
-    if NONINTERACTIVE:
-        raise ValueError(
-            "--init, --init-profile, and --edit-profile cannot be used "
-            "with --noninteractive"
-        )
-    ensure_writable_config_path(CONFIG_FILE)
-
-    class ConfigurationScreen(FormScreen):
-        FIELD_HELP = {
-            "chdir": "Working directory to enter before work; empty keeps the current directory.",
-            "model": "Model name.",
-            "api_key": "API key; OPENAI_API_KEY overrides this value at runtime.",
-            "base_url": "OpenAI-compatible API base URL.",
-            "proxy_server": "HTTP(S) proxy URL, such as http://user:pass@proxy:8080.",
-            "meta_organization": "Optional organization name or ID.",
-            "meta_project": "Optional project name or ID.",
-            "service_tier": "API service tier; off omits the setting.",
-            "explicit_prompt_cache": "Enable explicit prompt caching.",
-            "safety_identifier": "Optional OpenAI moderation safety identifier.",
-            "system_prompt": "System prompt text or prompt file/library references.",
-            "linenum_system_prompt": "System prompt for context file line numbers.",
-            "patch_system_prompt": "System prompt for patch mode.",
-            "plan_system_prompt": "System prompt for plan mode.",
-            "shell_system_prompt": "System prompt for shell command mode.",
-            "agent_system_prompt": "System prompt for agent mode.",
-            "agent_context_assist": (
-                "Context reviews: INTERVAL [PROFILE] [REASONING] [MODEL]; "
-                "0 or off disables them. PROFILE selects a configuration profile."
-            ),
-            "agent_prompt_assist": (
-                "In-memory prompt reviews: INTERVAL [PROFILE] [REASONING] [MODEL]; "
-                "0 or off disables them. PROFILE selects a configuration profile."
-            ),
-            "agent_context_expires": "Agent context expiry: DEFAULT [MIN] [MAX] turns, separated by spaces or colons.",
-            "line_numbers": "Prefix context files with line numbers; recommended on.",
-            "prompt_expansion": "Expand ^^promptname^^ references found in prompts.",
-            "plan": "Create a plan for review before using it as the task.",
-            "agent": "Run a multi-turn agent tool-call session.",
-            "agent_backup": "Backup [DEST] [SRC ...]; on or empty DEST uses each source's ../.mce-agent-backup; off disables backups.",
-            "agent_backup_interval": "Real-time minutes between backups; 0 backs up before every turn.",
-            "shell": "Generate, review, and run shell commands.",
-            "shell_trace": "Trace shell commands with strace.",
-            "shell_networking": "Allow networking for shell commands.",
-            "shell_timeout": "Shell command timeout in seconds; 0 disables the timeout.",
-            "patch": "Generate and apply file patches.",
-            "patch_review": "Review patches before writing files.",
-            "patch_branch": "Patch branch setting: off, on, or a branch name.",
-            "patch_suffix": "Suffix for patched files.",
-            "quiet": "Suppress extra output such as statistics and information.",
-            "temperature": "Sampling temperature from 0.0 to 2.0, or off.",
-            "top_p": "Top-p nucleus sampling from 0.0 to 1.0, or off.",
-            "reasoning": "Reasoning effort; off omits reasoning settings.",
-            "reasoning_mode": "Reasoning mode.",
-            "print_reasoning": "Include reasoning output in <think> tags.",
-            "token_limit": "Maximum input token count; must be positive.",
-            "max_output_tokens": "Maximum output token count; must be positive.",
-            "token_cost": "Input and output cost per million tokens, separated by spaces or a colon; off disables estimates.",
-            "max_file_size_kb": "Maximum context file size in KB.",
-            "files": "Context file paths separated by spaces, colons, or |; quote paths containing separators.",
-            "task_files": (
-                "Task prompt file paths separated by spaces, colons, or |; quote paths "
-                "containing separators. Read after --task and reread before each agent or shell turn."
-            ),
-            "images": (
-                "Image file paths separated by spaces, colons, or |; quote paths "
-                "containing separators. Sent as base64 without image processing."
-            ),
-            "response_format": "Response format: text, JSON, or JSON Schema.",
-            "response_json_repair": "Repair malformed JSON responses.",
-            "stream": "Stream text responses as they are generated.",
-            "response_verbosity": "Verbosity level for text responses.",
-            "llm_timeout": "API timeout in seconds; must be positive.",
-            "retry": "Maximum attempts for transient API failures; 0 or 1 disables retries.",
-            "extra_body": "Custom model parameters as key=value pairs or a JSON object.",
-            "log": "Log sessions to ~/.local/state/mince/logs.",
-            "api_log": "Store logs within the OpenAI-compatible API.",
-        }
-        HELP_LINES = FormScreen.HELP_LINES + (
-            "",
-            "Prompt references: @system|./prompt_name.md|/path/file additional text",
-            "@system refers to ./mce_system.md. Use F4 for multiline text.",
-            "^ marks values inherited from the parent profile.",
-            "DEFAULT or d restores the inherited value, or the built-in default.",
-            "To blank a text value, use Ctrl+U followed by Enter.",
-            "The API key stays masked and is edited only within this screen.",
-        )
-
-        def __init__(self, path: Path) -> None:
-            self.path = path
-            config = CONFIG_STORE.merged(path)
-            self.parent_name = CONFIG_STORE.inherit_profile_name(config, path)
-            defaults = (
-                CONFIG_STORE.merged(get_profile_path(self.parent_name))
-                if self.parent_name is not None
-                else DEFAULT_CONFIG.copy()
-            )
-            fields = tuple(
-                Field(
-                    name=name,
-                    label=name,
-                    kind=(
-                        "bool" if name in CONFIG_BOOLEAN_KEYS
-                        else "enum" if name in CONFIG_VALUE_CHOICES
-                        else "number" if (
-                            isinstance(default, int)
-                            and name not in ("agent_context_assist", "agent_prompt_assist")
-                        )
-                        else "text"
-                    ),
-                    default=coerce_bool(default) if name in CONFIG_BOOLEAN_KEYS else default,
-                    choices=CONFIG_VALUE_CHOICES.get(name, ()),
-                    description=self.FIELD_HELP.get(name, ""),
-                    secret=name == "api_key",
-                )
-                for name, default in DEFAULT_CONFIG.items()
-            )
-            super().__init__(
-                "Configuration", str(path), fields, config, defaults,
-                self.save_values, editor=edit_text,
-            )
-            self.default_label = (
-                f"Inherited from {self.parent_name}"
-                if self.parent_name is not None
-                else "Built-in default"
-            )
-
-        boolean_value = staticmethod(coerce_bool)
-
-        def field_label(self, field: Field) -> str:
-            inherited = (
-                self.parent_name is not None
-                and self.values[field.name] == self.defaults[field.name]
-            )
-            return ("^" if inherited else "") + field.label
-
-        def format_value(self, field: Field, value: Any) -> str:
-            if field.kind == "bool":
-                return "on" if coerce_bool(value) else "off"
-            if field.kind == "enum":
-                return str(parse_config_value(field.name, value))
-            if field.name == "agent_context_expires":
-                return normalize_agent_context_expires(value)
-            if (
-                field.name in (
-                    "agent_backup", "agent_context_assist", "agent_prompt_assist",
-                    "files", "task_files", "images", "token_cost",
-                )
-                and isinstance(value, (list, tuple))
-            ):
-                return shlex.join(str(part) for part in value)
-            return format_config_value(value)
-
-        def parse_value(self, field: Field, value: str) -> Any:
-            name = field.name
-            if value.strip() == "DEFAULT":
-                return self.defaults[name]
-            assignment = parse_config_assignment(
-                f"{name}={value}", self.values
-            )
-            parsed_value = assignment.value
-            parsed = parse_config_value(name, parsed_value)
-            for existing in (self.applied[name], self.defaults[name]):
-                if parsed == parse_config_value(name, existing):
-                    return existing
-            return parsed_value
-
-        def validate_value(self, field: Field, value: Any) -> Any:
-            parse_config_value(field.name, value)
-            return value
-
-        def save_values(self, values: dict[str, Any]) -> None:
-            CONFIG_STORE.save(values, self.path)
-
-    screen = ConfigurationScreen(CONFIG_FILE)
-    saved = Terminal.run(screen.run, palette=(("Amber", (214, 3)),))
-    print("Configuration saved." if saved else "Configuration unchanged.")
-
-
-def handle_copy_profile(
-    current_name: str,
-    new_name: str,
-    inherit: bool = False,
-) -> int:
-    action = "inherit" if inherit else "copy"
-    try:
-        current_name, new_name = CONFIG_STORE.copy_profile(
-            current_name, new_name, inherit=inherit
-        )
-    except Exception as exc:
-        print(f"ERROR: Failed to {action} profile: {exc}", file=sys.stderr)
-        return 1
-    if inherit:
-        print(f"Profile '{new_name}' inherited from '{current_name}'.")
-    else:
-        print(f"Profile '{current_name}' copied to '{new_name}'.")
-    return 0
-
-
-def handle_remove_profile(name: str) -> int:
-    try:
-        name, replacement = CONFIG_STORE.remove_profile(name)
-    except Exception as exc:
-        print(f"ERROR: Failed to remove profile: {exc}", file=sys.stderr)
-        return 1
-    if replacement is not None:
-        print(
-            f"Profile '{name}' override removed; "
-            f"using '{replacement}'."
-        )
-    else:
-        print(f"Profile '{name}' removed.")
-    return 0
-
-
-def handle_show_profiles(
-    profile_names: list[str] | None = None,
-    json_output: bool = False,
- ) -> int:
-    try:
-        ensure_config_exists()
-        profiles = CONFIG_STORE.profile_configs(profile_names)
-        profile_configs: dict[str, dict[str, Any]] = {}
-        sections: list[str] = []
-        for profile_name, profile_config in profiles.items():
-            if json_output:
-                profile_config["api_key"] = mask_api_key(
-                    profile_config.get("api_key", "")
-                )
-                profile_configs[profile_name] = profile_config
-                continue
-            profile_lines = [f"[{profile_name}]"]
-            profile_lines.extend(
-                format_config_line(config_name, value)
-                for config_name, value in profile_config.items()
-            )
-            sections.append("\n".join(profile_lines))
-        if json_output:
-            print(json.dumps(profile_configs, indent=2, ensure_ascii=False))
-        else:
-            page_or_print("\n\n".join(sections) + "\n")
-    except Exception as exc:
-        print(f"ERROR: Failed to show profiles: {exc}", file=sys.stderr)
-        return 1
-    return 0
-
-
-def handle_session_view(view_type: str, session_name: str) -> int:
-    view_specs = {
-        "log": ("logs", ".txt"),
-        "tree": ("trees", ".md"),
-    }
+def handle_log_view(session_name: str) -> int:
     try:
         session_name = validate_session_name(session_name)
-        directory, suffix = view_specs[view_type]
-        path = (
-            APP_DIR / directory / session_name / f"{session_name}{suffix}"
-            if view_type == "tree"
-            else APP_DIR / directory / f"{session_name}{suffix}"
-        )
+        path = APP_DIR / "logs" / f"{session_name}.txt"
         if not path.is_file():
             raise ValueError(f"session file does not exist: {path}")
         page_or_print(path.read_text(encoding="utf-8"))
     except Exception as exc:
         print(
-            f"ERROR: Failed to view {view_type} session: {exc}",
+            f"ERROR: Failed to view log session: {exc}",
             file=sys.stderr,
         )
         return 1
@@ -1340,28 +470,6 @@ def handle_remove_expired_data(keep_days: int) -> int:
     print(f"expired_data_removed={removed_count} keep_days={keep_days}")
     return 0
 
-
-
-@dataclass(frozen=True)
-class ShellTurn:
-    commands: tuple[ShellStep, ...]
-    output: str
-
-
-
-def format_shell_command_archive(
-    archived_turns: list[ShellTurn],
- ) -> str:
-    turn_blocks: list[str] = []
-    for turn in archived_turns:
-        if not turn.commands:
-            continue
-        turn_blocks.append(
-            f"<shell_turn index='{len(turn_blocks) + 1}'>\n"
-            f"{format_shell_commands(list(turn.commands), include_reasons=False)}\n"
-            "</shell_turn>"
-        )
-    return "\n".join(turn_blocks)
 
 def process_tool_review_input(
     tool_input: str,
@@ -1432,338 +540,6 @@ def review_tool_text(
                 continue
             return 'edit', revision_task
         print(invalid_choice_message)
-
-
-def review_shell_commands(
-    commands: list[ShellStep],
-    accept_noninteractive: bool = False,
-    accept_automatically: bool = False,
-) -> tuple[str, str | None]:
-    return review_tool_text(
-        format_shell_commands(commands),
-        'Run these shell commands? [y/n/p/h/e/E <prompt>]: ',
-        accept_automatically=accept_automatically,
-        accept_noninteractive=accept_noninteractive,
-    )
-
-def _shell_text(value: Any) -> str:
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return str(value or "")
-
-
-def _terminate_shell_process(
-    process: Any,
-    unit_name: str | None = None,
-) -> None:
-    if unit_name is not None:
-        try:
-            subprocess.run(
-                [
-                    "/usr/bin/systemctl",
-                    "--user",
-                    "kill",
-                    "--signal=SIGKILL",
-                    "--kill-whom=all",
-                    unit_name,
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        except Exception:
-            pass
-    if os.name == "posix":
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-            return
-        except ProcessLookupError:
-            return
-        except OSError:
-            pass
-    if process.poll() is None:
-        process.kill()
-
-
-def _contained_shell_command(
-    command: list[str],
-    paths: tuple[Path, ...],
-    shell_networking: bool,
-    unit_name: str,
-    timeout: int | None = None,
-) -> list[str]:
-    if sys.platform != "linux":
-        raise OSError("shell containment requires Linux")
-    arguments = [
-        "/usr/bin/systemd-run",
-        "--user",
-        "--quiet",
-        "--wait",
-        "--collect",
-        f"--unit={unit_name}",
-        "--pipe",
-        f"--working-directory={Path.cwd()}",
-        "--property=Type=exec",
-        "--property=ProtectSystem=strict",
-        "--property=ProtectHome=read-only",
-        "--property=PrivateTmp=yes",
-        "--property=PrivateDevices=yes",
-        "--property=NoNewPrivileges=yes",
-        "--property=ProtectClock=yes",
-        "--property=ProtectControlGroups=yes",
-        "--property=ProtectHostname=yes",
-        "--property=ProtectKernelLogs=yes",
-        "--property=ProtectKernelModules=yes",
-        "--property=ProtectKernelTunables=yes",
-        "--property=LockPersonality=yes",
-        "--property=RestrictRealtime=yes",
-        "--property=RestrictSUIDSGID=yes",
-        "--property=RestrictNamespaces=yes",
-        f"--property=RuntimeMaxSec={timeout if timeout is not None else 'infinity'}",
-    ]
-    arguments.extend(
-        f"--setenv={name}={value}"
-        for name, value in SHELL_PAGER_ENVIRONMENT.items()
-    )
-    if paths:
-        read_write_paths = " ".join(
-            json.dumps(str(path), ensure_ascii=False) for path in paths
-        )
-        arguments.append(f"--property=ReadWritePaths={read_write_paths}")
-    if not shell_networking:
-        arguments.extend(
-            [
-                "--property=PrivateNetwork=yes",
-                "--property=RestrictAddressFamilies=AF_UNIX",
-            ]
-        )
-    return [*arguments, "--", *command]
-
-
-def _shell_address_family_restriction() -> Callable[[], None]:
-    if sys.platform != "linux":
-        raise OSError("shell networking restrictions require Linux")
-    import pyseccomp as seccomp
-
-    seccomp_filter = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
-    denied_action = seccomp.ERRNO(errno.EAFNOSUPPORT)
-    for syscall in ("socket", "socketpair"):
-        seccomp_filter.add_rule(
-            denied_action,
-            syscall,
-            seccomp.Arg(0, seccomp.NE, socket.AF_UNIX),
-        )
-    return seccomp_filter.load
-
-
-def execute_shell_commands(
-    commands: list[ShellStep],
-    timeout: int | None = None,
-    contain: tuple[Path, ...] | None = None,
-    shell_networking: bool = False,
-    print_exit_status: bool = False,
-    shell_trace: bool = False,
-    turn_dir: Path | None = None,
-    tool_call_index: int = 0,
- ) -> str:
-    output_blocks: list[str] = []
-    command_timeout = int(timeout) if timeout else None
-    for index, step in enumerate(commands, start=1):
-        script_input = None
-        if step.lines:
-            script_input = "\n".join(step.lines) + "\n"
-        command_start_time = time.perf_counter()
-        try:
-            command = ["/bin/sh", "-c", step.command]
-            paths = contain
-            if shell_trace:
-                if sys.platform != "linux":
-                    raise OSError("shell tracing requires Linux")
-                if turn_dir is None:
-                    raise ValueError(
-                        "shell tracing requires a state turn directory"
-                    )
-                trace_path = turn_dir.resolve() / (
-                    f"response_shell_trace_{tool_call_index}_{index}"
-                )
-                trace_fd = os.open(
-                    trace_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600,
-                )
-                os.close(trace_fd)
-                command = [
-                    "strace",
-                    "-f",
-                    "-ttt",
-                    "-T",
-                    "-s",
-                    "0",
-                    "-v",
-                    "-yy",
-                    "-e",
-                    "trace=all",
-                    "-o",
-                    str(trace_path),
-                    "--",
-                    *command,
-                ]
-                if paths is not None:
-                    paths = (*paths, trace_path)
-            unit_name: str | None = None
-            preexec_fn: Callable[[], None] | None = None
-            if paths is not None:
-                unit_name = f"mince-shell-{os.getpid()}-{time.time_ns()}.service"
-                command = _contained_shell_command(
-                    command,
-                    paths,
-                    shell_networking,
-                    unit_name,
-                    command_timeout,
-                )
-            elif not shell_networking:
-                preexec_fn = _shell_address_family_restriction()
-            use_shell = contain is None and not shell_trace
-            process = subprocess.Popen(
-                step.command if use_shell else command,
-                shell=use_shell,
-                stdin=subprocess.PIPE if script_input is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env={**os.environ, **SHELL_PAGER_ENVIRONMENT},
-                start_new_session=os.name == "posix",
-                preexec_fn=preexec_fn,
-            )
-            try:
-                stdout, stderr = process.communicate(
-                    script_input,
-                    timeout=command_timeout,
-                )
-                status = str(process.returncode)
-            except subprocess.TimeoutExpired:
-                _terminate_shell_process(process, unit_name)
-                stdout, stderr = process.communicate()
-                status = "timeout"
-                stderr = (
-                    _shell_text(stderr) + "\n"
-                    if stderr
-                    else ""
-                ) + (
-                    f"command exceeded timeout of {command_timeout} seconds"
-                )
-            except BaseException:
-                _terminate_shell_process(process, unit_name)
-                try:
-                    process.communicate()
-                except Exception:
-                    pass
-                raise
-            stdout = _shell_text(stdout)
-            stderr = _shell_text(stderr)
-        except Exception as exc:
-            status = "error"
-            stdout = ""
-            stderr = f"{type(exc).__name__}: {exc}"
-
-        if VERBOSE and print_exit_status:
-            elapsed = time.perf_counter() - command_start_time
-            status_text = (
-                "timed out" if status == "timeout"
-                else "execution error" if status == "error"
-                else f"{status}"
-            )
-            print(
-                f"Exit status {index}/{len(commands)}: {status_text} "
-                f"({elapsed:.1f}s)",
-                file=sys.stderr,
-                flush=True,
-            )
-
-        stdout = "\n" + stdout if stdout != "" else stdout
-        stderr = "\n" + stderr if stderr != "" else stderr
-        output_blocks.append(
-            f"<shell_command index='{index}'>\n"
-            f"<shell>\n{format_shell_commands([step])}\n</shell>\n"
-            f"<exit_status>{status}</exit_status>\n"
-            f"<stdout>{stdout}</stdout>\n"
-            f"<stderr>{stderr}</stderr>\n"
-            "</shell_command>"
-        )
-    return "\n".join(output_blocks)
-
-def build_shell_followup_prompts(
-    system_prompt: str,
-    task: str,
-    shell_output: list[ShellTurn | str] | str,
-    json_schema: dict[str, Any] | None = None,
-    shell_command_archive: list[ShellTurn] | None = None,
- ) -> tuple[str, str]:
-    output_values = (
-        [shell_output] if isinstance(shell_output, str) else shell_output
-    )
-    output_history = [
-        value
-        if isinstance(value, ShellTurn)
-        else ShellTurn(commands=(), output=str(value))
-        for value in output_values
-    ]
-    archive_text = format_shell_command_archive(
-        shell_command_archive or []
-    )
-    archive_block = (
-        "<shell_command_context name='archive'>\n"
-        f"{archive_text}\n"
-        "</shell_command_context>"
-        if archive_text
-        else ""
-    )
-    shell_turn_blocks = "\n\n".join(
-        f"<shell_turn index='{index}'>\n"
-        f"<shell_output>\n{turn.output}\n</shell_output>\n"
-        "</shell_turn>"
-        for index, turn in enumerate(output_history, start=1)
-    )
-    return build_request_prompts(
-        system_prompt=system_prompt,
-        task=task,
-        context=None,
-        response_format="schema" if json_schema is not None else "text",
-        json_schema=json_schema,
-        additional_prompt=join_prompt_sections(archive_block, shell_turn_blocks),
-        additional_instructions=(
-            "The accepted shell commands from each turn have now been executed. "
-            "Their actual output is in `<shell_output>`. Decide whether more "
-            "commands are needed or end the session. Use action=commands with "
-            "a non-empty commands array when more shell work is needed; otherwise "
-            "use action=session_end with an empty commands array and a non-empty "
-            "reason that completes the session."
-        ),
-    )
-
-TOOL_REVISION_HEADING = (
-    "# Changes made below this line will be ignored; only text above this line will be used as the next task."
-)
-
-
-def edit_tool_revision_task(
-    tool_text: str,
-    previous_task: str = "",
- ) -> str:
-    previous_task = previous_task.strip()
-    editor_text = (
-        "\n\n"
-        + f"{TOOL_REVISION_HEADING}\n\n"
-        + (f"{previous_task}\n\n" if previous_task else "")
-        + tool_text
-    )
-    edited_text = edit_text(editor_text)
-    task_text, separator, _ = edited_text.partition(TOOL_REVISION_HEADING)
-    return (task_text if separator else edited_text).strip()
 
 
 PATCHES = PatchManager(
@@ -1926,176 +702,6 @@ def emit_stats(
     tag: str = "response_stats",
 ) -> None:
     _emit_stats(statsline, logger, tag, verbose=bool(VERBOSE))
-
-
-def resolve_config_option(
-    override: Any,
-    config: dict[str, Any],
-    key: str,
-    default: Any = None,
- ) -> Any:
-    if override is not None:
-        return override
-    return config.get(key, default)
-
-
-def resolve_bool_option(
-    override: bool | None,
-    config: dict[str, Any],
-    key: str,
-    default: bool = False,
- ) -> bool:
-    return coerce_bool(
-        resolve_config_option(override, config, key, default),
-        default,
-    )
-
-def parse_bool(value: str) -> bool:
-    try:
-        return parse_boolean(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-def change_working_directory(value: Any) -> None:
-    path_text = parse_config_value("chdir", value)
-    if not path_text:
-        return
-    try:
-        os.chdir(Path(path_text).expanduser())
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError(
-            f"cannot change working directory to {path_text!r} ({exc})"
-        ) from exc
-
-
-def resolve_runtime_config(
-    config: dict[str, Any],
-    args: argparse.Namespace,
-) -> dict[str, Any]:
-    resolved_config = config.copy()
-    for name, default in DEFAULT_CONFIG.items():
-        override = (
-            getattr(args, name, None)
-            if name not in ("api_key", "files", "line_numbers")
-            else None
-        )
-        resolved_config[name] = resolve_config_option(
-            override, config, name, default
-        )
-    if args.no_line_numbers is not None:
-        resolved_config["line_numbers"] = not args.no_line_numbers
-    if args.model is not None and args.token_cost is None:
-        resolved_config["token_cost"] = "off"
-    if (
-        args.apikey
-        or args.apikey_from_fd is not None
-        or os.getenv("OPENAI_API_KEY")
-    ):
-        resolved_config["api_key"] = ""
-    if args.files is not None or args.files_list is not None:
-        resolved_config["files"] = ""
-    if args.task_file is not None:
-        resolved_config["task_files"] = [str(path) for path in args.task_file]
-
-    return parse_config_values(resolved_config)
-
-
-
-
-def read_prompt_argument(value: str | list[str]) -> str:
-    if isinstance(value, list):
-        value = " ".join(value)
-    if value == "e":
-        edited_text = edit_text("").strip()
-        if not edited_text:
-            raise ValueError("Aborted")
-        return edited_text
-    if value == "-":
-        return sys.stdin.read().strip()
-    return value.strip()
-
-
-def read_prompt_arguments(values: list[list[str]]) -> str:
-    return join_prompt_sections(
-        *(read_prompt_argument(value) for value in values)
-    )
-
-
-
-
-def resolve_prompt_setting(
-    explicit_value: str | None,
-    prompt_file: Path | None,
-    config: dict[str, Any],
-    config_key: str,
-    default: str,
-    prompt_expansion_enabled: bool,
-    strip_configured_result: bool = False,
- ) -> str:
-    if explicit_value is not None:
-        prompt = str(explicit_value).strip()
-    elif prompt_file is not None:
-        prompt = read_prompt_files(prompt_file)
-    else:
-        prompt = PROMPTS.resolve(
-            config.get(config_key, default),
-            default,
-        )
-
-    expanded = expand_prompt_names(prompt, prompt_expansion_enabled)
-    if strip_configured_result and explicit_value is None and prompt_file is None:
-        return expanded.strip()
-    return expanded
-
-
-def format_config_detail_line(
-    config_name: str,
-    value: Any,
-    config: dict[str, Any],
-    inherited: bool = False,
-) -> str:
-    if config_name not in PROMPT_CONFIG_KEYS:
-        return format_config_line(config_name, value, inherited)
-
-    expanded_prompt = resolve_prompt_setting(
-        explicit_value=None,
-        prompt_file=None,
-        config=config,
-        config_key=config_name,
-        default=get_default_config_value(config_name),
-        prompt_expansion_enabled=coerce_bool(
-            config.get("prompt_expansion", "off")
-        ),
-        strip_configured_result=True,
-    )
-    one_line_expanded_prompt = " ".join(expanded_prompt.splitlines())
-    return (
-        f"{format_config_line(config_name, value, inherited)} "
-        f"[{one_line_expanded_prompt}]"
-    )
-
-
-def read_files_list(
-    paths: Path | list[Path],
-) -> list[str]:
-    list_paths = paths if isinstance(paths, list) else [paths]
-    files: list[str] = []
-    for list_path in list_paths:
-        try:
-            lines = list_path.read_text(encoding="utf-8").splitlines()
-        except Exception as exc:
-            raise ValueError(
-                f"cannot read files list {list_path} ({exc})"
-            ) from exc
-
-        for raw_line in lines:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            files.append(line)
-    return files
-
 
 
 def load_image_urls(file_paths: list[Path]) -> tuple[str, ...]:
@@ -2271,40 +877,6 @@ def build_context_sections(
     return sections
 
 
-def load_json_schema(path: Path) -> dict[str, Any]:
-    try:
-        raw = read_json_document(path, "schema file")
-        if not isinstance(raw, dict):
-            raise ValueError("Schema file must contain a JSON object")
-        return raw
-    except Exception as exc:
-        print(f"ERROR: Failed to load JSON schema: {path}\n{exc}", file=sys.stderr)
-        raise SystemExit(1)
-
-
-
-
-def format_model_response_log(
-    response_text: str,
-    reasoning: str,
-    response_tag: str = "response",
-) -> str:
-    reasoning_tag = (
-        "reasoning"
-        if response_tag == "response"
-        else f"{response_tag}_reasoning"
-    )
-    reasoning_block = (
-        f"<{reasoning_tag}>\n{reasoning}\n</{reasoning_tag}>\n"
-        if reasoning
-        else ""
-    )
-    return (
-        f"{reasoning_block}"
-        f"<{response_tag}>\n{response_text}\n</{response_tag}>\n"
-    )
-
-
 @dataclass
 class RecordedModelTurn:
     settings: ModelRequestSettings
@@ -2469,10 +1041,6 @@ class RecordedModelTurn:
 # OpenAI-compatible request
 # -------------------------------------------------------------------
 
-API_RETRY_MAX_DELAY_SECONDS = 8
-
-
-
 
 def report_request_error(
     exc: BaseException,
@@ -2484,22 +1052,6 @@ def report_request_error(
         message = f"ERROR: {format_exception_message(exc)}"
     print(message, file=sys.stderr)
     setattr(exc, "_mince_request_error_reported", True)
-
-
-def _log_api_request_event(error_logger: Any, message: str) -> None:
-    if error_logger is None:
-        return
-    try:
-        error_logger(
-            "<api_retry>\n"
-            f"{message}\n"
-            "</api_retry>\n"
-        )
-    except Exception as exc:
-        print(
-            f"ERROR: Failed to log API request event: {exc}",
-            file=sys.stderr,
-        )
 
 
 def execute_openai_request(
@@ -2534,93 +1086,10 @@ def execute_openai_request(
             )
             if report_errors:
                 report_request_error(exc, failure_message)
-            _log_api_request_event(error_logger, failure_message)
+            log_api_request_event(error_logger, failure_message)
             if not should_retry:
                 raise
             time.sleep(delay_seconds)
-
-
-def resolve_api_key(
-    config: dict[str, Any],
-    prompt: bool = False,
-    from_fd: int | None = None,
-) -> str:
-    try:
-        if prompt:
-            key = getpass.getpass("API key: ").strip()
-        elif from_fd is not None:
-            with os.fdopen(
-                from_fd, "r", encoding="utf-8", closefd=False
-            ) as key_file:
-                key = key_file.read().strip()
-        else:
-            key = os.getenv("OPENAI_API_KEY") or str(
-                config.get("api_key", "")
-            ).strip()
-    except (EOFError, OSError, OverflowError, ValueError) as exc:
-        detail = format_exception_message(exc)
-        raise ValueError(f"cannot read API key ({detail})") from exc
-    if key:
-        return key
-    raise ValueError(
-        "No API key found. Use --apikey or --apikey-from-fd FD, "
-        "configure it with --init, or set OPENAI_API_KEY."
-    )
-
-
-def model_settings_from_config(
-    config: dict[str, Any],
-    api_key: str,
-) -> ModelSettings:
-    return ModelSettings(
-        model=config["model"],
-        api_key=api_key,
-        openai_base_url=config["base_url"],
-        openai_proxy=config["proxy_server"],
-        openai_organization=config["meta_organization"],
-        openai_project=config["meta_project"],
-        response_verbosity=config["response_verbosity"],
-        temperature=config["temperature"],
-        top_p=config["top_p"],
-        max_output_tokens=config["max_output_tokens"],
-        openai_service_tier=config["service_tier"],
-        openai_reasoning=config["reasoning"],
-        reasoning_mode=config["reasoning_mode"],
-        explicit_prompt_cache=config["explicit_prompt_cache"],
-        extra_body=config["extra_body"],
-        llm_timeout=config["llm_timeout"],
-        retry=config["retry"],
-        safety_identifier=config["safety_identifier"],
-        api_log=config["api_log"],
-        response_json_repair=config["response_json_repair"],
-    )
-
-
-def load_secondary_profile(
-    name: str,
-    model: str | None = None,
-    reasoning: str | None = None,
-    *,
-    estimate_only: bool = False,
-) -> ModelRequestSettings:
-    name = validate_profile_name(name)
-    path = get_profile_path(name)
-    if not config_document_exists(path):
-        raise ValueError(f"profile '{name}' does not exist")
-    config = CONFIG_STORE.merged(path)
-    if model is not None:
-        config["model"] = model
-        config["token_cost"] = "off"
-    if reasoning is not None:
-        config["reasoning"] = reasoning
-    config = parse_config_values(config)
-    return ModelRequestSettings(
-        model_settings=model_settings_from_config(
-            config, "" if estimate_only else resolve_api_key(config)
-        ),
-        token_limit=config["token_limit"],
-        token_cost=config["token_cost"],
-    )
 
 
 def create_openai_client(settings: ModelSettings) -> OpenAI:
@@ -2894,230 +1363,6 @@ def consume_response_stream(
                 )
 
 
-
-def read_tree_prompt_file(
-    path: Path | list[Path],
-) -> tuple[dict[str, str], str | None, str | None]:
-    prompt_paths = path if isinstance(path, list) else [path]
-    lines: list[str] = []
-    for prompt_path in prompt_paths:
-        try:
-            lines.extend(
-                prompt_path.read_text(encoding="utf-8").splitlines()
-            )
-        except Exception as exc:
-            raise ValueError(
-                f"cannot read tree prompt file {prompt_path} ({exc})"
-            ) from exc
-    default_key = "__default__"
-    prompt_lines: dict[str, list[str]] = {}
-
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            continue
-        key, separator, value = raw_line.partition(":")
-        extension = key.strip().lower()
-        if separator and (extension == "*" or extension.startswith(".")):
-            prompt_lines.setdefault(extension, []).append(value.strip())
-        else:
-            prompt_lines.setdefault(default_key, []).append(line)
-
-    prompts = {
-        extension: "\n".join(lines_for_prompt).strip()
-        for extension, lines_for_prompt in prompt_lines.items()
-    }
-    exact_prompts = {
-        extension: prompt
-        for extension, prompt in prompts.items()
-        if extension not in (default_key, "*")
-    }
-    return exact_prompts, prompts.get("*"), prompts.get(default_key)
-
-
-def expand_tree_prompt_values(
-    prompts: tuple[dict[str, str], str | None, str | None],
-    enabled: bool,
- ) -> tuple[dict[str, str], str | None, str | None]:
-    exact_prompts, wildcard_prompt, default_prompt = prompts
-    return (
-        {
-            extension: expand_prompt_names(prompt, enabled)
-            for extension, prompt in exact_prompts.items()
-        },
-        (
-            expand_prompt_names(wildcard_prompt, enabled)
-            if wildcard_prompt is not None
-            else None
-        ),
-        (
-            expand_prompt_names(default_prompt, enabled)
-            if default_prompt is not None
-            else None
-        ),
-    )
-
-
-
-def tree_prompt_for_path(
-    path: Path,
-    prompts: tuple[dict[str, str], str | None, str | None],
-    fallback: str,
- ) -> str:
-    exact_prompts, wildcard_prompt, default_prompt = prompts
-    suffixes = path.suffixes
-    extension_candidates: list[str] = []
-    if suffixes:
-        extension_candidates.append("".join(suffixes).lower())
-        extension_candidates.extend(suffix.lower() for suffix in reversed(suffixes))
-
-    selected_prompt: str | None = None
-    for extension in extension_candidates:
-        if extension in exact_prompts:
-            selected_prompt = exact_prompts[extension]
-            break
-
-    if selected_prompt is None:
-        selected_prompt = wildcard_prompt
-    if selected_prompt is None:
-        selected_prompt = default_prompt
-    if selected_prompt is None:
-        return fallback
-    if default_prompt is not None and selected_prompt != default_prompt:
-        return join_prompt_sections(default_prompt, selected_prompt)
-    return selected_prompt
-
-
-
-
-def _tree_path_candidates(path: Path, roots: list[Path]) -> set[str]:
-    candidates = {path.as_posix(), path.name}
-    cwd = Path.cwd().resolve()
-    try:
-        candidates.add(path.relative_to(cwd).as_posix())
-    except ValueError:
-        pass
-
-    for root in roots:
-        base = root if root.is_dir() else root.parent
-        try:
-            relative = path.relative_to(base)
-        except ValueError:
-            continue
-        candidates.add(relative.as_posix())
-        candidates.add((Path(base.name) / relative).as_posix())
-    return candidates
-
-
-
-def _tree_pattern_matches(path: Path, patterns: list[str], roots: list[Path]) -> bool:
-    candidates = _tree_path_candidates(path, roots)
-    for raw_pattern in patterns:
-        pattern = raw_pattern.replace("\\", "/")
-        for candidate in candidates:
-            if fnmatch.fnmatchcase(candidate, pattern):
-                return True
-            try:
-                if Path(candidate).match(pattern):
-                    return True
-            except Exception:
-                continue
-    return False
-
-
-
-def expand_tree_file_paths(
-    input_names: list[str],
-    include_patterns: list[str],
-    exclude_patterns: list[str],
-    exclude_git: bool = True,
- ) -> tuple[list[Path], list[Path]]:
-    roots: list[Path] = []
-    candidates: list[Path] = []
-
-    for raw_name in input_names:
-        root = Path(raw_name).expanduser().resolve()
-        if not root.exists():
-            raise ValueError(f"tree input does not exist: {raw_name}")
-        roots.append(root)
-        if root.is_dir():
-            if exclude_git and ".git" in root.parts:
-                continue
-            for current_root, dir_names, file_names in os.walk(root):
-                if exclude_git:
-                    dir_names[:] = [
-                        name for name in dir_names if name != ".git"
-                    ]
-                for name in file_names:
-                    path = Path(current_root) / name
-                    if path.is_file():
-                        candidates.append(path)
-        elif root.is_file():
-            candidates.append(root)
-        else:
-            raise ValueError(f"tree input is not a file or directory: {raw_name}")
-
-    unique_candidates: dict[Path, None] = {}
-    for path in candidates:
-        if exclude_git and ".git" in path.parts[:-1]:
-            continue
-        resolved = path.resolve()
-        if resolved in unique_candidates:
-            continue
-        if exclude_git and ".git" in resolved.parts[:-1]:
-            continue
-        if exclude_patterns and _tree_pattern_matches(resolved, exclude_patterns, roots):
-            continue
-        if include_patterns and not _tree_pattern_matches(resolved, include_patterns, roots):
-            continue
-        unique_candidates[resolved] = None
-
-    return sorted(unique_candidates, key=lambda path: path.as_posix()), roots
-
-
-def resolve_tree_file_paths(
-    args: argparse.Namespace,
-    exclude_git: bool,
- ) -> tuple[list[Path], list[Path]]:
-    input_names = (
-        read_files_list(args.tree_files_list)
-        if args.tree_files_list
-        else list(args.tree_files or [])
-    )
-    file_paths, roots = expand_tree_file_paths(
-        input_names,
-        include_patterns=args.tree_include or [],
-        exclude_patterns=args.tree_exclude or [],
-        exclude_git=exclude_git,
-    )
-    if not file_paths:
-        raise ValueError("No files matched the tree inputs and filters.")
-    return file_paths, roots
-
-
-def tree_result_relative_path(path: Path, roots: list[Path]) -> Path:
-    cwd = Path.cwd().resolve()
-    try:
-        relative = path.relative_to(cwd)
-    except ValueError:
-        relative = None
-        for root in roots:
-            base = root if root.is_dir() else root.parent
-            try:
-                under_root = path.relative_to(base)
-            except ValueError:
-                continue
-            relative = Path(base.name) / under_root
-            break
-        if relative is None:
-            relative = Path(*path.parts[1:])
-    safe_parts = [part for part in relative.parts if part not in ("", ".", "..")]
-    if not safe_parts:
-        safe_parts = [path.name or "file"]
-    return Path(*safe_parts)
-
-
-
 def response_reasoning_encrypted_items(
     response_obj: Any,
 ) -> tuple[dict[str, Any], ...]:
@@ -3166,6 +1411,19 @@ def _is_openai_temp_error(exc: BaseException) -> bool:
         UnprocessableEntityError,
     ))
 
+SHELL_SERVICES = ShellServices(
+    record_model_turn=RecordedModelTurn,
+    execute_request=execute_openai_request,
+    is_temporary_error=_is_openai_temp_error,
+    report_error=report_request_error,
+    review_text=review_tool_text,
+    edit_revision_task=edit_tool_revision_task,
+    emit_response=emit_response_output,
+    format_response_stats=format_response_stats,
+    verbose=lambda: bool(VERBOSE),
+)
+
+
 AGENT_SERVICES = AgentServices(
     build_context_sections=build_context_sections,
     record_model_turn=RecordedModelTurn,
@@ -3174,8 +1432,12 @@ AGENT_SERVICES = AgentServices(
     report_error=report_request_error,
     patch_manager=PATCHES,
     review_text=review_tool_text,
-    review_shell=review_shell_commands,
-    execute_shell=execute_shell_commands,
+    review_shell=partial(
+        review_shell_commands, review_text=review_tool_text
+    ),
+    execute_shell=partial(
+        execute_shell_commands, verbose=lambda: bool(VERBOSE)
+    ),
     edit_revision_task=edit_tool_revision_task,
     emit_response=emit_response_output,
     write_output=partial(write_output_file, append=True),
@@ -3184,409 +1446,12 @@ AGENT_SERVICES = AgentServices(
 )
 
 
-def build_tree_request_prompts(
-    *,
-    file_path: Path,
-    task: str,
-    tree_task_prompts: tuple[dict[str, str], str | None, str | None],
-    tree_system_prompts: tuple[dict[str, str], str | None, str | None],
-    system_prompt: str,
-    linenum_system_prompt: str,
-    add_line_numbers: bool,
-    max_file_size_kb: int,
-    model: str,
-    response_format: str,
-    json_schema: dict[str, Any] | None,
-) -> tuple[str, str, str]:
-    context = "\n".join(
-        section
-        for _, section in build_context_sections(
-            file_paths=[file_path],
-            max_file_size_kb=max_file_size_kb,
-            add_line_numbers=add_line_numbers,
-            model=model,
-        )
-    )
-    selected_task = tree_prompt_for_path(
-        file_path, tree_task_prompts, task
-    )
-    selected_system_prompt = tree_prompt_for_path(
-        file_path, tree_system_prompts, system_prompt
-    )
-    full_system_prompt, user_prompt = build_request_prompts(
-        system_prompt=join_prompt_sections(
-            selected_system_prompt,
-            linenum_system_prompt if add_line_numbers else "",
-        ),
-        task=selected_task,
-        context=context,
-        response_format=response_format,
-        json_schema=json_schema,
-    )
-    return selected_task, full_system_prompt, user_prompt
-
-
-def run_tree_mode(
-    *,
-    file_paths: list[Path],
-    relative_paths: dict[Path, Path],
-    task: str,
-    tree_task_prompts: tuple[dict[str, str], str | None, str | None],
-    tree_system_prompts: tuple[dict[str, str], str | None, str | None],
-    system_prompt: str,
-    linenum_system_prompt: str,
-    add_line_numbers: bool,
-    max_file_size_kb: int,
-    tree_parallel: int,
-    token_limit: int,
-    model_settings: ModelSettings,
-    response_format: str,
-    json_schema: dict[str, Any] | None,
-    token_cost: tuple[float, float] | None,
-    print_reasoning: bool,
-    tree_session_dir: Path,
-    state_session_dir: Path,
-    combined_tree_path: Path,
-    log_enabled: bool,
-    log_path: Path | None,
-    cumulative_stats: CumulativeStats,
-    tree_session_stem: str = "",
-    initial_state_turn: int | None = None,
-    agent_backup: AgentBackup | None = None,
-    image_urls: tuple[str, ...] = (),
-) -> int:
-    retry = max(1, parse_retry_count(model_settings.retry))
-    model = model_settings.model
-    log_lock = threading.Lock()
-    db_lock = threading.Lock()
-    state_turn_lock = threading.Lock()
-    next_state_turn = (
-        next_state_turn_index(state_session_dir)
-        if initial_state_turn is None
-        else initial_state_turn
-    )
-
-    def append_tree_log(text: str) -> None:
-        with log_lock:
-            append_session_log(log_path, text, log_enabled)
-    def save_tree_state_turn(
-        request: RecordedModelTurn,
-        task: str,
-        response_obj: Any,
-        response: str,
-        error: str | None,
-    ) -> None:
-        nonlocal next_state_turn
-        with state_turn_lock:
-            turn = next_state_turn
-            next_state_turn += 1
-            request.start_state(state_session_dir, turn, task, file_paths)
-            if error is not None:
-                request.record_error(error)
-                return
-            try:
-                request.complete(response_obj, response)
-            except Exception as exc:
-                request.record_error(exc)
-                raise
-
-    state_db_path = str(tree_session_dir / f"{tree_session_stem}.dbm")
-    rel_to_path = {
-        relative_paths[path].as_posix(): path
-        for path in file_paths
-    }
-    try:
-        with db_lock, dbm.open(state_db_path, "c") as state_db:
-            for source_dir, _ in state_session_chain(state_session_dir)[1:]:
-                source_tree_dir = APP_DIR / "trees" / source_dir.name
-                source_db_path = str(
-                    source_tree_dir / f"{source_dir.name}.dbm"
-                )
-                if not dbm.whichdb(source_db_path):
-                    continue
-                with dbm.open(source_db_path, "r") as source_db:
-                    for rel in rel_to_path:
-                        key = rel.encode("utf-8")
-                        if key in state_db or key not in source_db:
-                            continue
-                        status = source_db[key]
-                        source_output_path = source_tree_dir / rel
-                        if source_output_path.is_file():
-                            output_path = tree_session_dir / rel
-                            output_path.parent.mkdir(
-                                parents=True, exist_ok=True
-                            )
-                            shutil.copyfile(
-                                source_output_path, output_path
-                            )
-                        elif status.startswith(b"complete"):
-                            status = b"pending"
-                        state_db[key] = status
-            for rel in rel_to_path:
-                key = rel.encode("utf-8")
-                if key not in state_db:
-                    state_db[key] = b"pending"
-            for key in list(state_db.keys()):
-                try:
-                    val = state_db[key].decode("utf-8", errors="replace")
-                    if val.startswith(("perm", "temp_error_exhausted")):
-                        state_db[key] = b"pending"
-                except Exception:
-                    pass
-    except Exception as exc:
-        print(f"ERROR: Failed to open tree state db {state_db_path}: {exc}", file=sys.stderr)
-        return 1
-
-    def get_statuses() -> dict[str, str]:
-        statuses: dict[str, str] = {}
-        with db_lock, dbm.open(state_db_path, "c") as state_db:
-            for rel in rel_to_path:
-                key = rel.encode("utf-8")
-                status = "pending"
-                if key in state_db:
-                    try:
-                        status = state_db[key].decode("utf-8", errors="replace")
-                    except Exception:
-                        pass
-                statuses[rel] = status
-        return statuses
-
-    def set_status(rel: str, status: str) -> None:
-        with db_lock, dbm.open(state_db_path, "c") as state_db:
-            state_db[rel.encode("utf-8")] = status.encode("utf-8")
-
-    failed_retries: dict[str, int] = {}
-
-    def schedule_tree_retry(rel: str, error_text: str) -> bool:
-        failed_retries[rel] = failed_retries.get(rel, 0) + 1
-        failed_attempt = failed_retries[rel]
-        failure_message = (
-            f"ERROR: Tree file {rel} failed "
-            f"(attempt {failed_attempt}/{retry}): {error_text}"
-        )
-        print(failure_message, file=sys.stderr)
-        _log_api_request_event(append_tree_log, failure_message)
-        if failed_attempt >= retry:
-            set_status(rel, f"temp_error_exhausted:{error_text}")
-            return False
-        return True
-
-    def process_file(file_path: Path) -> dict[str, Any]:
-        relative_path = relative_paths[file_path]
-        rel_str = relative_path.as_posix()
-        output_path = tree_session_dir / relative_path
-        result = ""
-        reasoning = ""
-        response_obj: Any = None
-        error_text: str | None = None
-        error_type: str = "none"
-        selected_task = task
-
-        def append_file_log(text: str) -> None:
-            append_tree_log(
-                f"<tree_file path={quote_tag_attribute(file_path)}>\n"
-                f"{text}</tree_file>\n"
-            )
-
-        def log_response(text: str, response_reasoning: str) -> None:
-            nonlocal reasoning
-            reasoning = response_reasoning
-            append_file_log(format_model_response_log(text, response_reasoning))
-
-        request = RecordedModelTurn(
-            ModelRequestSettings(model_settings, token_limit, token_cost),
-            cumulative_stats,
-            append_file_log,
-            prefix=f"request_type=tree tree_file={quote_tag_attribute(file_path)}",
-        )
-        if agent_backup is not None:
-            with state_turn_lock:
-                agent_backup.run_if_due()
-        with request.record():
-            try:
-                (
-                    selected_task, full_system_prompt, user_prompt,
-                ) = build_tree_request_prompts(
-                    file_path=file_path,
-                    task=task,
-                    tree_task_prompts=tree_task_prompts,
-                    tree_system_prompts=tree_system_prompts,
-                    system_prompt=system_prompt,
-                    linenum_system_prompt=linenum_system_prompt,
-                    add_line_numbers=add_line_numbers,
-                    max_file_size_kb=max_file_size_kb,
-                    model=model,
-                    response_format=response_format,
-                    json_schema=json_schema,
-                )
-                request.prepare(full_system_prompt, user_prompt)
-                request.check_token_limit()
-                request.log_request()
-                response_obj, result = request.call(
-                    image_urls=image_urls,
-                    response_format=response_format,
-                    json_schema=json_schema,
-                    retry=0,
-                    report_errors=False,
-                    response_logger=log_response,
-                )
-                if not result.strip():
-                    error_text = "LLM returned an empty response"
-                    error_type = "temp"
-                if response_format in ("json", "schema") and result.strip():
-                    try:
-                        result = pretty_json(
-                            result, model_settings.response_json_repair
-                        )
-                    except (ValueError, TypeError) as exc:
-                        error_text = f"Failed to parse JSON response: {exc}"
-                        error_type = "temp"
-            except BaseException as exc:
-                error_text = format_exception_message(exc, include_type=True)
-                error_type = "temp" if _is_openai_temp_error(exc) else "perm"
-        statsline = request.response_stats
-        stored_result = result
-        if not stored_result:
-            stored_result = f"ERROR: {error_text}" if error_text else ""
-        stored_result = format_response_output(stored_result, reasoning, print_reasoning)
-        try:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(stored_result, encoding="utf-8")
-        except Exception as exc:
-            if error_text is None:
-                error_text = format_exception_message(exc, include_type=True)
-            error_type = "perm"
-        save_tree_state_turn(
-            request=request,
-            task=selected_task,
-            response_obj=response_obj,
-            response=result,
-            error=(
-                f"{file_path}: {error_text}"
-                if error_text is not None
-                else None
-            ),
-        )
-        success = error_text is None
-        statsline += f" status={'ok' if success else 'error'}"
-        if error_text:
-            append_file_log(f"<error>{error_text}</error>\n")
-        emit_stats(statsline, append_file_log)
-        timestamp = int(time.time())
-        append_file_log(
-            f"<end_time>{time.ctime(timestamp)} [{timestamp}]</end_time>\n"
-        )
-        if success:
-            set_status(rel_str, "complete")
-            error_type = "none"
-        else:
-            if error_type == "none":
-                error_type = "perm"
-            set_status(rel_str, f"{error_type}_error:{error_text or 'unknown'}")
-        return {
-            "success": success,
-            "error_type": error_type,
-            "error": error_text,
-        }
-
-    backoff = 5
-    concurrency = max(1, tree_parallel)
-    while True:
-        pending = [
-            (rel, rel_to_path[rel])
-            for rel, status in get_statuses().items()
-            if not status.startswith(
-                ("complete", "perm_error", "temp_error_exhausted")
-            )
-        ]
-        if not pending:
-            break
-        workers = min(concurrency, len(pending))
-        if workers < 1:
-            workers = 1
-        temp_errors_this_round = 0
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as executor:
-                future_to_rel: dict = {}
-                for rel, fp in pending:
-                    fut = executor.submit(process_file, fp)
-                    future_to_rel[fut] = rel
-                for future in as_completed(future_to_rel):
-                    rel = future_to_rel[future]
-                    try:
-                        record = future.result()
-                        if record.get("success"):
-                            failed_retry_count = failed_retries.pop(rel, 0)
-                            if failed_retry_count:
-                                reset_message = (
-                                    f"INFO: Tree file {rel} succeeded after "
-                                    f"{failed_retry_count} "
-                                    f"{'retry' if failed_retry_count == 1 else 'retries'}; "
-                                    "retry counter reset."
-                                )
-                                _log_api_request_event(
-                                    append_tree_log, reset_message
-                                )
-                        elif record.get("error_type") == "temp":
-                            if schedule_tree_retry(
-                                rel,
-                                str(record.get("error") or "unknown error"),
-                            ):
-                                temp_errors_this_round += 1
-                        else:
-                            failure_message = (
-                                f"ERROR: Tree file {rel} failed: "
-                                f"{record.get('error') or 'unknown error'}"
-                            )
-                            print(failure_message, file=sys.stderr)
-                            _log_api_request_event(
-                                append_tree_log, failure_message
-                            )
-                    except BaseException as exc:
-                        error_text = format_exception_message(exc, include_type=True)
-                        set_status(rel, f"temp_error:{error_text}")
-                        if schedule_tree_retry(rel, error_text):
-                            temp_errors_this_round += 1
-        except Exception as exc:
-            print(f"ERROR: Failed to run tree workers: {exc}", file=sys.stderr)
-            temp_errors_this_round += 1
-        if temp_errors_this_round > 0:
-            concurrency = max(1, concurrency // 2)
-            backoff = min(backoff * 2, API_RETRY_MAX_DELAY_SECONDS)
-            time.sleep(backoff)
-        else:
-            concurrency = min(tree_parallel, concurrency + 1)
-            backoff = 1
-    all_complete = all(
-        status.startswith("complete")
-        for status in get_statuses().values()
-    )
-    combined_parts: list[str] = []
-    for rel in sorted(rel_to_path.keys()):
-        out_path = tree_session_dir / rel
-        try:
-            res = out_path.read_text(encoding="utf-8") if out_path.exists() else ""
-        except Exception:
-            res = f"ERROR: cannot read {out_path}"
-        combined_parts.append(
-            f"------------------------------------------------------------------------\n"
-            f"# **{rel}**\n"
-            f"------------------------------------------------------------------------\n"
-            f"\n{res.rstrip()}\n\n"
-        )
-    try:
-        combined_tree_path.parent.mkdir(parents=True, exist_ok=True)
-        combined_tree_path.write_text("\n".join(combined_parts), encoding="utf-8")
-    except Exception as exc:
-        print(f"ERROR: Failed to write combined tree result {combined_tree_path}: {exc}", file=sys.stderr)
-        return 1
-    if VERBOSE:
-        print(
-            f"tree_output_file={combined_tree_path} "
-            f"tree_output_directory={tree_session_dir}",
-            file=sys.stderr,
-        )
-    return 0 if all_complete else 1
+TREE_SERVICES = TreeServices(
+    build_context_sections=build_context_sections,
+    record_model_turn=RecordedModelTurn,
+    is_temporary_error=_is_openai_temp_error,
+    verbose=lambda: bool(VERBOSE),
+)
 
 
 # -------------------------------------------------------------------
@@ -3608,6 +1473,13 @@ CLI_COMPATIBILITY_OPTIONS: dict[str, tuple[str, bool]] = {
     "--openai-extra-body": ("--extra-body", False),
     "--show-profiles": ("--print-profiles", False),
 }
+
+
+def parse_bool(value: str) -> bool:
+    try:
+        return parse_boolean(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def parse_args() -> argparse.Namespace:
@@ -3651,6 +1523,252 @@ def parse_args() -> argparse.Namespace:
         metavar="PATH",
         help="Change to PATH before any work or requested files are loaded",
     )
+    parser.add_argument(
+        "--model",
+        metavar="MODEL",
+        help="Override configured model",
+    )
+    api_key_group = parser.add_mutually_exclusive_group()
+    api_key_group.add_argument(
+        "--apikey",
+        action="store_true",
+        help="Prompt for the API key (overrides OPENAI_API_KEY and config)",
+    )
+    api_key_group.add_argument(
+        "--apikey-from-fd",
+        metavar="FD",
+        type=int,
+        help=(
+            "Read the API key from file descriptor FD "
+            "(overrides OPENAI_API_KEY and config)"
+        ),
+    )
+    register_argument(
+        parser,
+        "--base-url",
+        dest="base_url",
+        metavar="URL",
+        help="OpenAI-compatible API base URL",
+    )
+    add_legacy_argument(parser, "--openai-base-url")
+    register_argument(
+        parser,
+        "--proxy-server",
+        dest="proxy_server",
+        metavar="URL",
+        help="HTTP(S) proxy URL (eg: http://user:pass@proxy:8080)",
+    )
+    add_legacy_argument(parser, "--openai-proxy")
+    register_argument(
+        parser,
+        "--meta-organization",
+        dest="meta_organization",
+        metavar="TEXT",
+        help="Optional organization ID",
+    )
+    add_legacy_argument(parser, "--openai-organization")
+    register_argument(
+        parser,
+        "--meta-project",
+        dest="meta_project",
+        metavar="TEXT",
+        help="Optional project name or ID",
+    )
+    add_legacy_argument(parser, "--openai-project")
+    register_argument(
+        parser,
+        "--service-tier",
+        dest="service_tier",
+        choices=CONFIG_VALUE_CHOICES["service_tier"],
+        help="Service tier",
+    )
+    add_legacy_argument(parser, "--openai-service-tier")
+    parser.add_argument(
+        "--response-format",
+        choices=CONFIG_VALUE_CHOICES["response_format"],
+        default=None,
+        help="LLM response format in text, JSON or JSON-Schema",
+    )
+    register_argument(
+        parser,
+        "--response-json-repair",
+        boolean=True,
+        help="Repair malformed JSON responses (default: off)",
+    )
+    register_argument(
+        parser,
+        "--stream",
+        boolean=True,
+        help="Stream text responses as they are generated",
+    )
+    register_argument(
+        parser,
+        "--explicit-prompt-cache",
+        boolean=True,
+        help="Enable explicit prompt caching (default: off)",
+    )
+    parser.add_argument(
+        "--schema-file",
+        metavar="FILE",
+        type=Path,
+        help="Path to a JSON Schema file (required for --response-format schema)",
+    )
+    parser.add_argument(
+        "--response-verbosity",
+        choices=CONFIG_VALUE_CHOICES["response_verbosity"],
+        default=None,
+        help="Verbosity level for text responses (default: off)",
+    )
+    parser.add_argument(
+        "--temperature",
+        metavar="FLOAT",
+        type=str,
+        help="Sampling temperature (0.0-2.0) or 'off' to disable",
+    )
+    parser.add_argument(
+        "--top-p",
+        metavar="FLOAT",
+        type=str,
+        help="Top-p nucleus sampling (0.0-1.0) or 'off' to disable",
+    )
+    register_argument(
+        parser,
+        "--reasoning",
+        dest="reasoning",
+        choices=CONFIG_VALUE_CHOICES["reasoning"],
+        help="Reasoning effort level (off to disable)",
+    )
+    add_legacy_argument(parser, "--openai-reasoning")
+    parser.add_argument(
+        "--reasoning-mode",
+        choices=CONFIG_VALUE_CHOICES["reasoning_mode"],
+        type=str,
+        help="Reasoning mode (standard or pro)",
+    )
+    register_argument(
+        parser,
+        "--extra-body",
+        dest="extra_body",
+        metavar="PARAMETERS",
+        help="Custom model parameters as key=value pairs or a JSON object",
+    )
+    add_legacy_argument(
+        parser, "--openai-extra-body", metavar="KEY=VALUE[,KEY=VALUE,...]"
+    )
+    parser.add_argument(
+        "--token-limit",
+        metavar="LIMIT",
+        type=int,
+        help="Maximum allowed input token count (65534)",
+    )
+    parser.add_argument(
+        "--token-cost",
+        nargs="+",
+        metavar=("INPUT", "OUTPUT"),
+        help=(
+            "Input and output cost per million tokens as two space- or "
+            "colon-separated values (or 'off' to disable)"
+        ),
+    )
+    parser.add_argument(
+        "--max-output-tokens",
+        metavar="LIMIT",
+        type=int,
+        help="Maximum output tokens the LLM will use (65534)",
+    )
+    parser.add_argument(
+        "--llm-timeout",
+        metavar="SECONDS",
+        type=int,
+        help="Timeout for the API request (300)",
+    )
+    parser.add_argument(
+        "--retry",
+        metavar="COUNT",
+        type=parse_retry_count,
+        help=(
+            "Maximum attempts for transient API failures "
+            f"(default: {DEFAULT_CONFIG['retry']}; 0 or 1 disables retries)"
+        ),
+    )
+    register_argument(
+        parser,
+        "--no-line-numbers",
+        boolean=True,
+        help="Do not prefix line numbers to context files",
+    )
+    register_argument(
+        parser,
+        "--print-reasoning",
+        boolean=True,
+        help="Include the reasoning output in <think> tags",
+    )
+    config_print_group = parser.add_mutually_exclusive_group()
+    config_print_group.add_argument(
+        "--print-default-config",
+        action="store_true",
+        help="Print the built-in default configuration as JSON",
+    )
+    config_print_group.add_argument(
+        "--print-current-config",
+        action="store_true",
+        help="Print the current profile document as JSON",
+    )
+    config_print_group.add_argument(
+        "--set-config",
+        metavar="NAME=VALUE",
+        nargs="+",
+        action="extend",
+        help=(
+            "Set one or more configuration values "
+            "(use DEFAULT to reset them; may be repeated)"
+        ),
+    )
+    config_print_group.add_argument(
+        "--set-config-from",
+        nargs=2,
+        metavar=("NAME", "PROFILE"),
+        help="Set a configuration value for NAME from another profile",
+    )
+    config_print_group.add_argument(
+        "--get-config",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="NAME",
+        help=("Get a configuration value, or all values if NAME is omitted "
+              "(^ marks values inherited from the parent profile)"),
+    )
+    config_print_group.add_argument(
+        "--get-config-detail",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="NAME",
+        help=(
+            "Get a configuration value with system prompts expanded and "
+            "enclosed in square brackets, or all values if NAME is omitted "
+            "(^ marks values inherited from the parent profile)"
+        ),
+    )
+    register_argument(
+        parser,
+        "--log",
+        boolean=True,
+        help="Log session to HOME/.local/state/mince/logs",
+    )
+    register_argument(
+        parser,
+        "--api-log",
+        boolean=True,
+        help="Store requests and responses in the OpenAI API (default: on)",
+    )
+    register_argument(
+        parser,
+        "--quiet",
+        boolean=True,
+        help="Suppress printing of extra output (stats, information)",
+    )
 
     ask_group = parser.add_mutually_exclusive_group()
     ask_group.add_argument(
@@ -3665,7 +1783,6 @@ def parse_args() -> argparse.Namespace:
             "(may be repeated; use - for STDIN or e to edit)"
         ),
     )
-
     ask_group.add_argument(
         "--ask-file",
         metavar="FILE",
@@ -3674,7 +1791,6 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="Read and combine ask prompts from one or more files",
     )
-
     parser.add_argument(
         "-t",
         "--task",
@@ -3686,7 +1802,6 @@ def parse_args() -> argparse.Namespace:
             "(may be repeated; use - for STDIN or e to edit)"
         ),
     )
-
     parser.add_argument(
         "-T",
         "--task-file",
@@ -3700,6 +1815,45 @@ def parse_args() -> argparse.Namespace:
             "reread before each agent or shell turn"
         ),
     )
+    sys_prompt_group = parser.add_mutually_exclusive_group()
+    sys_prompt_group.add_argument(
+        "--system-prompt",
+        metavar="TEXT",
+        help="System prompt override",
+    )
+    sys_prompt_group.add_argument(
+        "--system-prompt-file",
+        metavar="FILE",
+        type=Path,
+        help="Read the system prompt from the given file",
+    )
+    register_argument(
+        parser,
+        "--system-prompt-with-task",
+        boolean=True,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--patch-system-prompt",
+        metavar="TEXT",
+        help="System prompt for patch mode",
+    )
+    parser.add_argument(
+        "--plan-system-prompt",
+        metavar="TEXT",
+        help="System prompt for plan mode",
+    )
+    parser.add_argument(
+        "--linenum-system-prompt",
+        metavar="TEXT",
+        help="System prompt for handling context file line numbers",
+    )
+    register_argument(
+        parser,
+        "--prompt-expansion",
+        boolean=True,
+        help="Expand ^^promptname^^ references using the prompt library (default: off)",
+    )
 
     register_argument(
         parser,
@@ -3708,7 +1862,59 @@ def parse_args() -> argparse.Namespace:
         help="Create an AI prompt for review before using it as the task",
     )
 
-    add_agent_arguments(parser, register_argument)
+    register_argument(
+        parser, "--agent", boolean=True,
+        help=(
+            "Run a multi-turn AI agent tool-call session, automatically confirming and outputting each call before execution; "
+            "patches overwrite source files unless --patch-suffix is specified. Conflicting standalone patch and shell options are ignored"
+        ),
+    )
+    parser.add_argument(
+        "--agent-backup", nargs="*", default=None, metavar=("DEST", "SRC"),
+        help=(
+            "Back up SRC directories with cp --reflink=auto (default source: working directory). DEST defaults to each "
+            "source's ../.mce-agent-backup; use on or an empty DEST to select the default with explicit sources. "
+            "Custom DEST mirrors absolute source parent paths and stores SRC-SESSION_NAME snapshots with numbered suffixes for repeated backups"
+        ),
+    )
+    parser.add_argument(
+        "--agent-backup-interval", metavar="MINUTES", type=float,
+        help="Real-time minutes between backups, checked before each turn (0 for every turn; default: 12)",
+    )
+    confirmation_group = parser.add_mutually_exclusive_group()
+    confirmation_group.add_argument("--agent-review", action="store_true", help="Review agent tool calls and changes before execution (requires agent mode)")
+    confirmation_group.add_argument("--agent-auto", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--agent-context-expires", nargs="+", metavar="TURNS",
+        help="Set agent context expiry DEFAULT [MIN] [MAX] in turns, separated by spaces or colons "
+        f"(default: {DEFAULT_CONFIG['agent_context_expires']})",
+    )
+    parser.add_argument(
+        "--agent-context-assist", nargs="*", default=None, metavar="VALUE",
+        help=(
+            "Run an independent context review every INTERVAL agent turns. Accepts INTERVAL [PROFILE] [REASONING] [MODEL]; "
+            "PROFILE selects a configuration profile, with optional reasoning and model overrides (default: off or 0)"
+        ),
+    )
+    parser.add_argument(
+        "--agent-prompt-assist", nargs="*", default=None, metavar="VALUE",
+        help=(
+            "Review and adjust in-memory agent system and tool-call prompts every INTERVAL agent turns. "
+            "Accepts INTERVAL [PROFILE] [REASONING] [MODEL]; PROFILE selects a configuration profile, "
+            "with optional reasoning and model overrides (default: off or 0)"
+        ),
+    )
+    parser.add_argument(
+        "--agent-hook-context", nargs="+", metavar="SCRIPT",
+        help="Run scripts before each agent turn and include successful standard output in <hook_content> tags",
+    )
+    parser.add_argument(
+        "--agent-profile", dest="agent_profiles", action="append", metavar="NAME[,NAME...]",
+        help="Load one or more stored profiles as individual agent-prefixed controller tools",
+    )
+    parser.add_argument("--agent-profile-default", metavar="NAME", help="Replace the default agent continuation tool with stored profile NAME")
+    parser.add_argument("--agent-tool-list", action="store_true", help="List built-in and selected agent profile tool call names and descriptions")
+    parser.add_argument("--agent-system-prompt", metavar="TEXT", help="System prompt for agent mode")
 
     files_group = parser.add_mutually_exclusive_group()
     files_group.add_argument(
@@ -3747,6 +1953,118 @@ def parse_args() -> argparse.Namespace:
             "patch, planpatch, shell, plantask, agent)"
         ),
     )
+    profile_action_group = parser.add_mutually_exclusive_group()
+    profile_action_group.add_argument(
+        "--init",
+        action="store_true",
+        help="Edit the configuration in a full-screen terminal interface",
+    )
+    profile_action_group.add_argument(
+        "--init-profile",
+        "--edit-profile",
+        metavar="NAME",
+        help="Initialize or edit a configuration profile in the terminal interface",
+    )
+    profile_action_group.add_argument(
+        "--copy-profile",
+        metavar="NEW_NAME",
+        help=(
+            "Copy the current configuration profile to a new profile or "
+            "overwrite config"
+        ),
+    )
+    profile_action_group.add_argument(
+        "--remove-profile",
+        metavar="NAME",
+        help="Remove a user configuration profile or restore a built-in alias",
+    )
+    profile_action_group.add_argument(
+        "--list-profiles",
+        action="store_true",
+        help="List available configuration profiles",
+    )
+    profile_action_group.add_argument(
+        "--inherit-profile",
+        metavar="NEW_NAME",
+        help="Create a new configuration profile inheriting the current profile",
+    )
+    register_argument(
+        profile_action_group,
+        "--print-profiles",
+        nargs="*",
+        metavar="NAME",
+        help="Display all configuration profiles or only the named profiles",
+    )
+    profile_action_group.add_argument(
+        "--print-profiles-json",
+        nargs="*",
+        metavar="NAME",
+        help="Display all configuration profiles or only the named profiles as a JSON object keyed by name",
+    )
+    add_legacy_argument(profile_action_group, "--show-profiles")
+    profile_action_group.add_argument(
+        "--prompt-list",
+        action="store_true",
+        help="List stored prompts and their profile assignments",
+    )
+    profile_action_group.add_argument(
+        "--prompt-reset-default",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TYPE,...",
+        help=(
+            "Reset builtin system prompt files to default (types: system, "
+            "linenum, patch, plan, shell, agent; default: all)"
+        ),
+    )
+    profile_action_group.add_argument(
+        "--prompt-edit",
+        nargs="+",
+        metavar=("NAME", "TEXT"),
+        help="Edit or create the prompt NAME or form it from additional TEXT arguments",
+    )
+    profile_action_group.add_argument(
+        "--prompt-assign",
+        nargs=2,
+        metavar=("NAME", "TYPE"),
+        help="Add prompt NAME to the current profile prompt TYPE (types: system, linenum, patch, plan, shell, agent)",
+    )
+    profile_action_group.add_argument(
+        "--prompt-assign-text",
+        nargs=2,
+        metavar=("NAME", "TYPE"),
+        help="Replace the current profile prompt TYPE with text content of prompt NAME",
+    )
+    profile_action_group.add_argument(
+        "--prompt-assign-replace",
+        nargs=2,
+        metavar=("NAME", "TYPE"),
+        help="Replace the current profile prompt TYPE with prompt NAME",
+    )
+    profile_action_group.add_argument(
+        "--prompt-unassign",
+        nargs="+",
+        metavar=("NAME", "TYPE"),
+        help="Remove prompt NAME from the current profile with optional prompt TYPE",
+    )
+    profile_action_group.add_argument(
+        "--prompt-remove",
+        metavar="NAME",
+        help="Remove prompt NAME from all profiles and delete it; remove a mce system prompt to reset it",
+    )
+    profile_action_group.add_argument(
+        "--prompt-print",
+        nargs="*",
+        metavar="NAME",
+        help="Print all stored prompts or specified prompts with NAMES",
+    )
+    profile_action_group.add_argument(
+        "--prompt-print-json",
+        nargs="*",
+        metavar="NAME",
+        help="Print all stored prompts or specified prompts as a JSON object keyed by name",
+    )
 
     parser.add_argument(
         "-o",
@@ -3762,28 +2080,24 @@ def parse_args() -> argparse.Namespace:
         boolean=True,
         help="Generate, review, and run shell commands for the task",
     )
-
     register_argument(
         parser,
         "--shell-trace",
         boolean=True,
         help="Trace shell commands with strace in session state (default: off)",
     )
-
     parser.add_argument(
         "--shell-timeout",
         metavar="SECONDS",
         type=int,
         help="Timeout for shell commands in seconds (0 to disable; default: disabled)",
     )
-
     register_argument(
         parser,
         "--shell-networking",
         boolean=True,
         help="Allow networking for shell commands (default: off)",
     )
-
     parser.add_argument(
         "--contain",
         nargs="*",
@@ -3792,8 +2106,20 @@ def parse_args() -> argparse.Namespace:
         metavar="PATH",
         help=argparse.SUPPRESS,
     )
-
     add_legacy_argument(parser, "--contain-networking")
+    parser.add_argument(
+        "--shell-system-prompt",
+        metavar="TEXT",
+        help="System prompt for shell command mode",
+    )
+    parser.add_argument(
+        '--shell-session-print-json',
+        nargs='+',
+        metavar=('SESSION', 'TURN'),
+        help=(
+            'Print a shell session response as JSON, optionally for TURN'
+        ),
+    )
 
     register_argument(
         parser,
@@ -3987,222 +2313,10 @@ def parse_args() -> argparse.Namespace:
         parser, "--tree-reuse-session", nargs=None, metavar="NAME"
     )
 
-    sys_prompt_group = parser.add_mutually_exclusive_group()
-    sys_prompt_group.add_argument(
-        "--system-prompt",
-        metavar="TEXT",
-        help="System prompt override",
-    )
-
-    sys_prompt_group.add_argument(
-        "--system-prompt-file",
-        metavar="FILE",
-        type=Path,
-        help="Read the system prompt from the given file",
-    )
-
-    register_argument(
-        parser,
-        "--system-prompt-with-task",
-        boolean=True,
-        help=argparse.SUPPRESS,
-    )
-
-    parser.add_argument(
-        "--patch-system-prompt",
-        metavar="TEXT",
-        help="System prompt for patch mode",
-    )
-
-    parser.add_argument(
-        "--shell-system-prompt",
-        metavar="TEXT",
-        help="System prompt for shell command mode",
-    )
-    parser.add_argument(
-        "--plan-system-prompt",
-        metavar="TEXT",
-        help="System prompt for plan mode",
-    )
-
-    parser.add_argument(
-        "--model",
-        metavar="MODEL",
-        help="Override configured model",
-    )
-
     parser.add_argument(
         "--list-models",
         action="store_true",
         help="List available models",
-    )
-
-    api_key_group = parser.add_mutually_exclusive_group()
-    api_key_group.add_argument(
-        "--apikey",
-        action="store_true",
-        help="Prompt for the API key (overrides OPENAI_API_KEY and config)",
-    )
-
-    api_key_group.add_argument(
-        "--apikey-from-fd",
-        metavar="FD",
-        type=int,
-        help=(
-            "Read the API key from file descriptor FD "
-            "(overrides OPENAI_API_KEY and config)"
-        ),
-    )
-
-    register_argument(
-        parser,
-        "--base-url",
-        dest="base_url",
-        metavar="URL",
-        help="OpenAI-compatible API base URL",
-    )
-
-    add_legacy_argument(parser, "--openai-base-url")
-
-    register_argument(
-        parser,
-        "--proxy-server",
-        dest="proxy_server",
-        metavar="URL",
-        help="HTTP(S) proxy URL (eg: http://user:pass@proxy:8080)",
-    )
-
-    add_legacy_argument(parser, "--openai-proxy")
-
-    register_argument(
-        parser,
-        "--meta-organization",
-        dest="meta_organization",
-        metavar="TEXT",
-        help="Optional organization ID",
-    )
-
-    add_legacy_argument(parser, "--openai-organization")
-
-    register_argument(
-        parser,
-        "--meta-project",
-        dest="meta_project",
-        metavar="TEXT",
-        help="Optional project name or ID",
-    )
-
-    add_legacy_argument(parser, "--openai-project")
-
-    register_argument(
-        parser,
-        "--service-tier",
-        dest="service_tier",
-        choices=CONFIG_VALUE_CHOICES["service_tier"],
-        help="Service tier",
-    )
-
-    add_legacy_argument(parser, "--openai-service-tier")
-
-    parser.add_argument(
-        "--response-format",
-        choices=CONFIG_VALUE_CHOICES["response_format"],
-        default=None,
-        help="LLM response format in text, JSON or JSON-Schema",
-    )
-
-    register_argument(
-        parser,
-        "--response-json-repair",
-        boolean=True,
-        help="Repair malformed JSON responses (default: off)",
-    )
-    register_argument(
-        parser,
-        "--stream",
-        boolean=True,
-        help="Stream text responses as they are generated",
-    )
-
-    register_argument(
-        parser,
-        "--explicit-prompt-cache",
-        boolean=True,
-        help="Enable explicit prompt caching (default: off)",
-    )
-
-    parser.add_argument(
-        "--schema-file",
-        metavar="FILE",
-        type=Path,
-        help="Path to a JSON Schema file (required for --response-format schema)",
-    )
-
-    parser.add_argument(
-        "--response-verbosity",
-        choices=CONFIG_VALUE_CHOICES["response_verbosity"],
-        default=None,
-        help="Verbosity level for text responses (default: off)",
-    )
-
-    parser.add_argument(
-        "--temperature",
-        metavar="FLOAT",
-        type=str,
-        help="Sampling temperature (0.0-2.0) or 'off' to disable",
-    )
-
-    parser.add_argument(
-        "--top-p",
-        metavar="FLOAT",
-        type=str,
-        help="Top-p nucleus sampling (0.0-1.0) or 'off' to disable",
-    )
-
-    register_argument(
-        parser,
-        "--reasoning",
-        dest="reasoning",
-        choices=CONFIG_VALUE_CHOICES["reasoning"],
-        help="Reasoning effort level (off to disable)",
-    )
-
-    add_legacy_argument(parser, "--openai-reasoning")
-
-    parser.add_argument(
-        "--reasoning-mode",
-        choices=CONFIG_VALUE_CHOICES["reasoning_mode"],
-        type=str,
-        help="Reasoning mode (standard or pro)",
-    )
-
-    register_argument(
-        parser,
-        "--extra-body",
-        dest="extra_body",
-        metavar="PARAMETERS",
-        help="Custom model parameters as key=value pairs or a JSON object",
-    )
-
-    add_legacy_argument(
-        parser, "--openai-extra-body", metavar="KEY=VALUE[,KEY=VALUE,...]"
-    )
-
-    parser.add_argument(
-        "--token-limit",
-        metavar="LIMIT",
-        type=int,
-        help="Maximum allowed input token count (65534)",
-    )
-
-    parser.add_argument(
-        "--token-cost",
-        nargs="+",
-        metavar=("INPUT", "OUTPUT"),
-        help=(
-            "Input and output cost per million tokens as two space- or "
-            "colon-separated values (or 'off' to disable)"
-        ),
     )
 
     parser.add_argument(
@@ -4212,270 +2326,23 @@ def parse_args() -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--max-output-tokens",
-        metavar="LIMIT",
-        type=int,
-        help="Maximum output tokens the LLM will use (65534)",
-    )
-
-    parser.add_argument(
-        "--llm-timeout",
-        metavar="SECONDS",
-        type=int,
-        help="Timeout for the API request (300)",
-    )
-
-    parser.add_argument(
-        "--retry",
-        metavar="COUNT",
-        type=parse_retry_count,
-        help=(
-            "Maximum attempts for transient API failures "
-            f"(default: {DEFAULT_CONFIG['retry']}; 0 or 1 disables retries)"
-        ),
-    )
-
-    parser.add_argument(
-        "--linenum-system-prompt",
-        metavar="TEXT",
-        help="System prompt for handling context file line numbers",
-    )
-
-    register_argument(
-        parser,
-        "--no-line-numbers",
-        boolean=True,
-        help="Do not prefix line numbers to context files",
-    )
-
-    register_argument(
-        parser,
-        "--print-reasoning",
-        boolean=True,
-        help="Include the reasoning output in <think> tags",
-    )
-
-    config_print_group = parser.add_mutually_exclusive_group()
-    config_print_group.add_argument(
-        "--print-default-config",
-        action="store_true",
-        help="Print the built-in default configuration as JSON",
-    )
-
-    config_print_group.add_argument(
-        "--print-current-config",
-        action="store_true",
-        help="Print the current profile document as JSON",
-    )
-
-    config_print_group.add_argument(
-        "--set-config",
-        metavar="NAME=VALUE",
-        nargs="+",
-        action="extend",
-        help=(
-            "Set one or more configuration values "
-            "(use DEFAULT to reset them; may be repeated)"
-        ),
-    )
-
-    config_print_group.add_argument(
-        "--set-config-from",
-        nargs=2,
-        metavar=("NAME", "PROFILE"),
-        help="Set a configuration value for NAME from another profile",
-    )
-
-    config_print_group.add_argument(
-        "--get-config",
-        nargs="?",
-        const="",
-        default=None,
-        metavar="NAME",
-        help=("Get a configuration value, or all values if NAME is omitted "
-              "(^ marks values inherited from the parent profile)"),
-    )
-
-    config_print_group.add_argument(
-        "--get-config-detail",
-        nargs="?",
-        const="",
-        default=None,
-        metavar="NAME",
-        help=(
-            "Get a configuration value with system prompts expanded and "
-            "enclosed in square brackets, or all values if NAME is omitted "
-            "(^ marks values inherited from the parent profile)"
-        ),
-    )
-
-
-    register_argument(
-        parser,
-        "--log",
-        boolean=True,
-        help="Log session to HOME/.local/state/mince/logs",
-    )
-
-    register_argument(
-        parser,
-        "--api-log",
-        boolean=True,
-        help="Store requests and responses in the OpenAI API (default: on)",
-    )
-
-    register_argument(
-        parser,
-        "--quiet",
-        boolean=True,
-        help="Suppress printing of extra output (stats, information)",
-    )
-
-    parser.add_argument(
         "--debug",
         action="store_true",
         help="Output the request and response objects within tags",
     )
 
-    profile_action_group = parser.add_mutually_exclusive_group()
+
+    profile_action_group.add_argument("--agent-profile-edit", nargs="+", metavar=("NAME", "TEXT"), help="Edit or create agent profile NAME, or form it from additional TEXT arguments")
+    profile_action_group.add_argument("--agent-profile-description", nargs="+", metavar=("NAME", "TEXT"), help="Set agent profile NAME description from optional TEXT or an editor")
     profile_action_group.add_argument(
-        "--init",
-        action="store_true",
-        help="Edit the configuration in a full-screen terminal interface",
+        "--agent-profile-type", nargs="+", metavar=("NAME", "TYPE"),
+        help=f"Set agent profile NAME type; omit TYPE for custom (types: {agent_profile_type_choices()})",
     )
-
-    profile_action_group.add_argument(
-        "--init-profile",
-        "--edit-profile",
-        metavar="NAME",
-        help="Initialize or edit a configuration profile in the terminal interface",
-    )
-
-    profile_action_group.add_argument(
-        "--copy-profile",
-        metavar="NEW_NAME",
-        help=(
-            "Copy the current configuration profile to a new profile or "
-            "overwrite config"
-        ),
-    )
-
-    profile_action_group.add_argument(
-        "--remove-profile",
-        metavar="NAME",
-        help="Remove a user configuration profile or restore a built-in alias",
-    )
-
-    profile_action_group.add_argument(
-        "--list-profiles",
-        action="store_true",
-        help="List available configuration profiles",
-    )
-
-    profile_action_group.add_argument(
-        "--inherit-profile",
-        metavar="NEW_NAME",
-        help="Create a new configuration profile inheriting the current profile",
-    )
-
-    register_argument(
-        profile_action_group,
-        "--print-profiles",
-        nargs="*",
-        metavar="NAME",
-        help="Display all configuration profiles or only the named profiles",
-    )
-
-    profile_action_group.add_argument(
-        "--print-profiles-json",
-        nargs="*",
-        metavar="NAME",
-        help="Display all configuration profiles or only the named profiles as a JSON object keyed by name",
-    )
-
-    add_legacy_argument(profile_action_group, "--show-profiles")
-
-    profile_action_group.add_argument(
-        "--prompt-list",
-        action="store_true",
-        help="List stored prompts and their profile assignments",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-reset-default",
-        nargs="?",
-        const="",
-        default=None,
-        metavar="TYPE,...",
-        help=(
-            "Reset builtin system prompt files to default (types: system, "
-            "linenum, patch, plan, shell, agent; default: all)"
-        ),
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-edit",
-        nargs="+",
-        metavar=("NAME", "TEXT"),
-        help="Edit or create the prompt NAME or form it from additional TEXT arguments",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-assign",
-        nargs=2,
-        metavar=("NAME", "TYPE"),
-        help="Add prompt NAME to the current profile prompt TYPE (types: system, linenum, patch, plan, shell, agent)",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-assign-text",
-        nargs=2,
-        metavar=("NAME", "TYPE"),
-        help="Replace the current profile prompt TYPE with text content of prompt NAME",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-assign-replace",
-        nargs=2,
-        metavar=("NAME", "TYPE"),
-        help="Replace the current profile prompt TYPE with prompt NAME",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-unassign",
-        nargs="+",
-        metavar=("NAME", "TYPE"),
-        help="Remove prompt NAME from the current profile with optional prompt TYPE",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-remove",
-        metavar="NAME",
-        help="Remove prompt NAME from all profiles and delete it; remove a mce system prompt to reset it",
-    )
-
-    register_argument(
-        parser,
-        "--prompt-expansion",
-        boolean=True,
-        help="Expand ^^promptname^^ references using the prompt library (default: off)",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-print",
-        nargs="*",
-        metavar="NAME",
-        help="Print all stored prompts or specified prompts with NAMES",
-    )
-
-    profile_action_group.add_argument(
-        "--prompt-print-json",
-        nargs="*",
-        metavar="NAME",
-        help="Print all stored prompts or specified prompts as a JSON object keyed by name",
-    )
-
-    add_agent_profile_arguments(profile_action_group)
+    profile_action_group.add_argument("--agent-profile-copy", nargs=2, metavar=("NAME", "NEW_NAME"), help="Copy agent profile NAME to NEW_NAME")
+    profile_action_group.add_argument("--agent-profile-rename", nargs=2, metavar=("NAME", "NEW_NAME"), help="Rename agent profile NAME to NEW_NAME")
+    profile_action_group.add_argument("--agent-profile-remove", metavar="NAME", help="Remove agent profile NAME")
+    profile_action_group.add_argument("--agent-profile-print-json", nargs="*", metavar="NAME", help="Dump stored agent profiles as JSON keyed by name")
+    profile_action_group.add_argument("--agent-profile-list", action="store_true", help="List stored agent profile names and descriptions")
 
     session_view_group = parser.add_mutually_exclusive_group()
     session_view_group.add_argument(
@@ -4504,15 +2371,6 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    parser.add_argument(
-        '--shell-session-print-json',
-        nargs='+',
-        metavar=('SESSION', 'TURN'),
-        help=(
-            'Print a shell session response as JSON, optionally for TURN'
-        ),
-    )
-
     session_view_group.add_argument(
         "--remove-expired-data",
         nargs="?",
@@ -4524,19 +2382,10 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
-    if (args.ask is not None or args.ask_file is not None) and (
-        args.task is not None or args.task_file is not None
-    ):
-        parser.error(
-            "--ask and --ask-file cannot be combined with --task or --task-file"
-        )
-    if args.noninteractive and (args.init or args.init_profile is not None):
-        parser.error(
-            "--init, --init-profile, and --edit-profile cannot be used "
-            "with --noninteractive"
-        )
-    if args.apikey_from_fd is not None and args.apikey_from_fd < 0:
-        parser.error("--apikey-from-fd requires a non-negative file descriptor")
+    try:
+        validate_config_options(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.estimate_only and args.list_models:
         parser.error("--estimate-only cannot be combined with --list-models")
     warn_agent_options(args)
@@ -4546,11 +2395,7 @@ def parse_args() -> argparse.Namespace:
             "patches are saved in session state.",
             file=sys.stderr,
         )
-    if args.system_prompt_with_task is not None:
-        print(
-            "WARNING: --system-prompt-with-task is deprecated and has no effect.",
-            file=sys.stderr,
-        )
+    warn_config_options(args)
     used_options = {argument.split("=", 1)[0] for argument in sys.argv[1:]}
     for deprecated, (replacement, warn) in CLI_COMPATIBILITY_OPTIONS.items():
         if warn and deprecated in used_options:
@@ -4562,9 +2407,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def disable_patch_shell_conflicting_options(args: argparse.Namespace) -> None:
+    disable_shell_options(args)
     disabled_options: dict[str, Any] = {
         "patch": False,
-        "shell": False,
         "patch_branch": False,
         "patch_branch_remove": None,
         "patch_merge": None,
@@ -4574,9 +2419,10 @@ def disable_patch_shell_conflicting_options(args: argparse.Namespace) -> None:
     for option_name, value in disabled_options.items():
         setattr(args, option_name, value)
 
-
 def disable_ask_conflicting_options(args: argparse.Namespace) -> None:
     disable_patch_shell_conflicting_options(args)
+    disable_shell_options(args, include_execution=True)
+    disable_tree_options(args)
     disabled_options: dict[str, Any] = {
         "files": None,
         "files_list": None,
@@ -4591,27 +2437,12 @@ def disable_ask_conflicting_options(args: argparse.Namespace) -> None:
         "agent_hook_context": None,
         "agent_profiles": None,
         "agent_profile_default": None,
-        "contain": None,
-        "shell_networking": False,
-        "shell_trace": False,
-        "shell_timeout": 0,
         "patch_review": False,
         "patch_suffix": None,
         "patch_system_prompt": None,
-        "shell_system_prompt": None,
         "agent_system_prompt": None,
         "resume_session": None,
         "resume_session_skip_verify": False,
-        "tree_files": None,
-        "tree_files_list": None,
-        "tree_task": None,
-        "tree_task_file": None,
-        "tree_system_prompt_file": None,
-        "tree_exclude": None,
-        "tree_exclude_git": None,
-        "tree_include": None,
-        "tree_show_only": False,
-        "tree_parallel": None,
         "linenum_system_prompt": None,
         "no_line_numbers": None,
     }
@@ -4625,7 +2456,6 @@ def disable_ask_conflicting_options(args: argparse.Namespace) -> None:
 def run_main(cumulative_stats: CumulativeStats) -> int:
     json_schema = None
 
-    global CONFIG_FILE
     global VERBOSE
     global DEBUG
     global NONINTERACTIVE
@@ -4638,18 +2468,12 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         change_working_directory(args.chdir)
     ensure_config_directory()
 
-    if args.profile is not None:
-        if not args.profile.isidentifier():
-            print(f"ERROR: Invalid profile name '{args.profile}'.", file=sys.stderr)
-            return 1
-        if not config_document_exists(get_profile_path(args.profile)):
-            print(
-                f"ERROR: Profile '{args.profile}' does not exist.",
-                file=sys.stderr,
-            )
-            return 1
-    CONFIG_FILE = get_profile_path(args.profile or "config")
-    base_profile = args.profile or "config"
+    try:
+        config_path = resolve_profile_path(args.profile)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    base_profile = config_path.stem
     session_timestamp = int(time.time())
     session_rand_part = "".join(random.choices(string.ascii_letters + string.digits, k=8))
     session_stem = (
@@ -4660,7 +2484,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         args.log = True
         args.quiet = True
 
-    startup_config = merged_config(write_updates=False)
+    startup_config = merged_config(config_path, write_updates=False)
     if args.chdir is None:
         change_working_directory(startup_config["chdir"])
     if resolve_bool_option(args.quiet, startup_config, "quiet"):
@@ -4692,14 +2516,14 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             verbose=lambda: bool(VERBOSE),
         )
         agent_backup.run_if_due()
-    ensure_config_exists()
+    ensure_config_exists(config_path)
 
     if args.shell_session_print_json is not None:
         return handle_shell_session_print_json(
             args.shell_session_print_json,
             resolve_bool_option(
                 args.response_json_repair,
-                merged_config(get_profile_path(args.profile or "config")),
+                merged_config(config_path),
                 "response_json_repair",
             ),
         )
@@ -4937,9 +2761,9 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         return handle_remove_expired_data(args.remove_expired_data)
 
     if args.log_view is not None:
-        return handle_session_view("log", args.log_view)
+        return handle_log_view(args.log_view)
     if args.tree_view is not None:
-        return handle_session_view("tree", args.tree_view)
+        return handle_tree_view(args.tree_view, pager=page_or_print)
 
     if args.quiet:
         VERBOSE = 0
@@ -4947,19 +2771,14 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
     if args.debug:
         DEBUG = 1
 
-    if args.init or args.init_profile is not None:
-        try:
-            if args.init_profile is not None:
-                new_name = validate_profile_name(args.init_profile)
-                CONFIG_FILE = get_profile_path(new_name)
-            init_config_interactive()
-        except (OSError, ValueError) as exc:
-            print(
-                f"ERROR: Failed to initialize configuration: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        return 0
+    profile_status = handle_profile_action(
+        args,
+        config_path,
+        noninteractive=NONINTERACTIVE,
+        pager=page_or_print,
+    )
+    if profile_status is not None:
+        return profile_status
 
     if args.agent_profile_list:
         return handle_agent_profile_list()
@@ -4984,63 +2803,13 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
     if args.agent_profile_remove is not None:
         return handle_agent_profile_remove(args.agent_profile_remove)
 
-    if args.prompt_list:
-        return handle_prompt_list()
-    if args.prompt_reset_default is not None:
-        return handle_prompt_reset_default(args.prompt_reset_default)
-    if args.prompt_print_json is not None:
-        return handle_prompt_print(args.prompt_print_json, json_output=True)
-    if args.prompt_print is not None:
-        return handle_prompt_print(args.prompt_print)
-    if args.prompt_edit is not None:
-        return handle_prompt_edit(args.prompt_edit)
-    if args.prompt_assign is not None:
-        return handle_prompt_assign(args.prompt_assign, base_profile)
-    if args.prompt_assign_text is not None:
-        return handle_prompt_assign(
-            args.prompt_assign_text, base_profile, "string"
-        )
-    if args.prompt_assign_replace is not None:
-        return handle_prompt_assign(
-            args.prompt_assign_replace, base_profile, "replace"
-        )
-    if args.prompt_unassign is not None:
-        return handle_prompt_unassign(args.prompt_unassign, base_profile)
-    if args.prompt_remove is not None:
-        return handle_prompt_remove(args.prompt_remove)
-
-
-    if args.list_profiles:
-        for name in sorted(CONFIG_STORE.profile_names()):
-            print(name)
-        return 0
-
-    if args.print_profiles is not None:
-        return handle_show_profiles(args.print_profiles)
-    if args.print_profiles_json is not None:
-        return handle_show_profiles(
-            args.print_profiles_json,
-            json_output=True,
-        )
-
-    if args.inherit_profile:
-        return handle_copy_profile(
-            base_profile, args.inherit_profile, inherit=True
-        )
-
-    if args.copy_profile:
-        return handle_copy_profile(base_profile, args.copy_profile)
-
-    if args.remove_profile:
-        return handle_remove_profile(args.remove_profile)
-
     if args.patch_file_print is not None:
         return PATCHES.print_file(
             args.patch_file_print,
             patch_turn=patch_file_print_turn,
         )
     if args.patch_file_apply is not None:
-        patch_config = merged_config()
+        patch_config = merged_config(config_path)
         return PATCHES.apply_file(
             args.patch_file_apply,
             patch_config,
@@ -5049,89 +2818,11 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             patch_suffix_argument=args.patch_suffix,
             patch_branch_argument=args.patch_branch,
         )
-    if args.set_config_from:
-        name, source_profile = args.set_config_from
-        try:
-            CONFIG_STORE.set_from_profile(CONFIG_FILE, name, source_profile)
-        except Exception as exc:
-            print(
-                f"ERROR: Failed to set configuration from profile: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        return 0
+    config_status = handle_config_action(args, config_path)
+    if config_status is not None:
+        return config_status
 
-    if args.set_config:
-        try:
-            CONFIG_STORE.set_values(CONFIG_FILE, args.set_config)
-        except ValueError as exc:
-            print(f"ERROR: Invalid config assignment: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    if args.get_config is not None or args.get_config_detail is not None:
-        config = merged_config()
-        detail_requested = args.get_config_detail is not None
-        requested_name = (
-            args.get_config_detail
-            if detail_requested
-            else args.get_config
-        )
-        name = str(requested_name or "").strip()
-        if name:
-            if name not in config:
-                print(f"ERROR: Configuration value '{name}' does not exist.", file=sys.stderr)
-                return 1
-            items = ((name, config[name]),)
-        else:
-            items = config.items()
-
-        inherited_names = inherited_config_names(CONFIG_FILE)
-        if detail_requested:
-            try:
-                output_lines = [
-                    format_config_detail_line(
-                        config_name,
-                        value,
-                        config,
-                        inherited=config_name in inherited_names,
-                    )
-                    for config_name, value in items
-                ]
-            except Exception as exc:
-                print(
-                    f"ERROR: Failed to get config detail: {exc}",
-                    file=sys.stderr,
-                )
-                return 1
-        else:
-            output_lines = [
-                format_config_line(
-                    config_name,
-                    value,
-                    inherited=config_name in inherited_names,
-                )
-                for config_name, value in items
-            ]
-        for output_line in output_lines:
-            print(output_line)
-        return 0
-
-    if args.print_default_config:
-        print(json.dumps(DEFAULT_CONFIG, indent=2, ensure_ascii=False))
-        return 0
-
-    if args.print_current_config:
-        try:
-            current_config = read_config_document(CONFIG_FILE)
-            current_config["api_key"] = mask_api_key(current_config.get("api_key", ""))
-            print(json.dumps(current_config, indent=2, ensure_ascii=False))
-        except Exception as exc:
-            print(f"ERROR: Unable to read config file: {exc}", file=sys.stderr)
-            return 1
-        return 0
-
-    profile_config = merged_config()
+    profile_config = merged_config(config_path)
     if args.agent is None:
         args.agent = resolve_bool_option(None, profile_config, "agent")
         if args.agent:
@@ -5156,27 +2847,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         print(f"ERROR: Failed to load agent profiles: {exc}", file=sys.stderr)
         return 1
 
-    tree_mode = (
-        args.tree_files is not None or args.tree_files_list is not None
-    )
-
-    tree_exclude_git = (
-        args.tree_exclude_git
-        if args.tree_exclude_git is not None
-        else True
-    )
-    tree_option_used = any(
-        value is not None
-        for value in (
-            args.tree_task,
-            args.tree_task_file,
-            args.tree_system_prompt_file,
-            args.tree_exclude,
-            args.tree_include,
-            args.tree_exclude_git,
-            args.tree_parallel,
-        )
-    ) or args.tree_show_only
+    tree_mode = tree_mode_requested(args)
     file_names: list[str] = []
     task_files = (
         resolve_context_file_paths(config["task_files"])
@@ -5185,29 +2856,19 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
     )
     task_supplied = args.task is not None or bool(task_files)
     task_text = ""
-    tree_task_prompts: tuple[dict[str, str], str | None, str | None] = ({}, None, None)
+
+    try:
+        validate_tree_options(args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if tree_mode:
-        if ask_mode or args.task is not None or args.task_file is not None or args.files is not None or args.files_list is not None:
-            print("ERROR: tree mode cannot be combined with regular task, ask, or file options", file=sys.stderr)
+        try:
+            task, tree_task_prompts = read_tree_task(args)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        if not args.tree_show_only and args.tree_task is None and args.tree_task_file is None:
-            print("ERROR: tree mode requires --tree-task or --tree-task-file", file=sys.stderr)
-            return 1
-        if args.tree_show_only:
-            task = ""
-        elif args.tree_task is not None:
-            task = read_prompt_argument(args.tree_task)
-        else:
-            try:
-                tree_task_prompts = read_tree_prompt_file(args.tree_task_file)
-            except ValueError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 1
-            task = ""
-    elif tree_option_used:
-        print("ERROR: tree options require --tree-files or --tree-files-list", file=sys.stderr)
-        return 1
     elif not ask_mode and not args.list_models:
         if args.task or task_files:
             task_text = read_prompt_arguments(args.task) if args.task else ""
@@ -5234,17 +2895,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         task = ""
 
     if tree_mode and args.tree_show_only:
-        try:
-            tree_file_paths, _ = resolve_tree_file_paths(
-                args, tree_exclude_git
-            )
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-
-        for tree_file_path in tree_file_paths:
-            print(tree_file_path)
-        return 0
+        return handle_tree_show_only(args)
 
     patch_mode = config["patch"]
     shell_mode = config["shell"]
@@ -5304,9 +2955,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         if (agent_mode or shell_mode) and task_files
         else None
     )
-    tree_task_prompts = expand_tree_prompt_values(
-        tree_task_prompts, prompt_expansion_enabled
-    )
     add_line_numbers = config["line_numbers"]
 
     if config["quiet"]:
@@ -5326,57 +2974,19 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         patch_suffix = ''
         suffix_provided = False
 
-    if tree_mode and (
-        plan_mode
-        or patch_mode
-        or shell_mode
-        or contain is not None
-        or shell_networking
-        or shell_trace
-        or agent_mode
-    ):
-        print(
-            "ERROR: tree mode cannot be combined with --plan, --patch, --shell, "
-            "--contain, --shell-networking, --shell-trace, or --agent",
-            file=sys.stderr,
-        )
-        return 1
-    if patch_mode and shell_mode:
-        print("ERROR: --shell cannot be combined with --patch", file=sys.stderr)
-        return 1
-    if contain is not None and not (shell_mode or agent_mode):
-        print("ERROR: --contain requires --shell or --agent", file=sys.stderr)
-        return 1
-    if shell_networking and not (shell_mode or agent_mode):
-        print(
-            "ERROR: --shell-networking requires --shell or --agent",
-            file=sys.stderr,
-        )
-        return 1
-    if shell_trace and not (shell_mode or agent_mode):
-        print(
-            "ERROR: --shell-trace requires --shell or --agent",
-            file=sys.stderr,
-        )
-        return 1
-    if shell_trace and shutil.which("strace") is None:
-        print(
-            "ERROR: --shell-trace requires strace to be available in PATH",
-            file=sys.stderr,
-        )
+    if tree_mode:
+        try:
+            validate_tree_mode_options(config, contain)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    try:
+        validate_shell_options(args, config, contain, task_files)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     if agent_mode and (args.ask or args.ask_file):
         print("ERROR: --agent only supports --task or --task-file", file=sys.stderr)
-        return 1
-    if (
-        shell_mode
-        and args.resume_session is None
-        and not (args.task or task_files)
-    ):
-        print("ERROR: --shell requires --task or --task-file", file=sys.stderr)
-        return 1
-    if shell_mode and (args.ask or args.ask_file):
-        print("ERROR: --shell only supports --task or --task-file", file=sys.stderr)
         return 1
     if (
         agent_mode
@@ -5439,38 +3049,13 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                 print(model_name)
         return 0
 
-    def resolve_prompt_option(
-        config_key: str,
-        strip_configured_result: bool = False,
-    ) -> str:
-        return resolve_prompt_setting(
-            explicit_value=getattr(args, config_key),
-            prompt_file=(
-                args.system_prompt_file
-                if config_key == 'system_prompt'
-                else None
-            ),
-            config=config,
-            config_key=config_key,
-            default=DEFAULT_PROMPT_LIBRARY_REFERENCES[config_key],
-            prompt_expansion_enabled=prompt_expansion_enabled,
-            strip_configured_result=strip_configured_result,
-        )
-
-    system_prompt = resolve_prompt_option('system_prompt')
-    linenum_system_prompt = resolve_prompt_option(
-        'linenum_system_prompt', strip_configured_result=True
-    )
-    patch_system_prompt = resolve_prompt_option(
-        'patch_system_prompt', strip_configured_result=True
-    )
-    shell_system_prompt = resolve_prompt_option(
-        'shell_system_prompt', strip_configured_result=True
-    )
-    agent_system_prompt = resolve_prompt_option(
-        'agent_system_prompt', strip_configured_result=True
-    )
-    plan_system_prompt = resolve_prompt_option('plan_system_prompt')
+    prompts = resolve_system_prompts(config, args)
+    system_prompt = prompts["system_prompt"]
+    linenum_system_prompt = prompts["linenum_system_prompt"]
+    patch_system_prompt = prompts["patch_system_prompt"]
+    shell_system_prompt = prompts["shell_system_prompt"]
+    agent_system_prompt = prompts["agent_system_prompt"]
+    plan_system_prompt = prompts["plan_system_prompt"]
 
     token_limit = config["token_limit"]
     if config["reasoning"] == "off":
@@ -5592,37 +3177,22 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                 )
                 if resume_turn_dir is not None:
                     if shell_mode:
-                        reused_shell_turn = load_reused_session_shell_turn(
+                        (
+                            reused_shell_turn,
+                            task,
+                            shell_revision_task,
+                        ) = load_reused_shell_session(
                             resume_state_session_dir,
                             turn=resume_session_turn,
+                            task=task,
+                            task_supplied=task_supplied,
+                            task_file_prompt=task_file_prompt,
+                            response_json_repair=response_json_repair,
+                            expand_prompt=partial(
+                                expand_prompt_names,
+                                enabled=prompt_expansion_enabled,
+                            ),
                         )
-                        reused_task = reused_shell_turn.task
-                        if task_supplied:
-                            if not task:
-                                raise ValueError(
-                                    "resumed session revision task cannot be empty"
-                                )
-                            shell_revision_task = (
-                                task_file_prompt.text
-                                if task_file_prompt is not None
-                                else task
-                            )
-                        task = expand_prompt_names(
-                            reused_task,
-                            prompt_expansion_enabled,
-                        )
-                        if shell_revision_task is not None:
-                            reused_shell_turn = (
-                                load_reused_session_shell_command_turn(
-                                    resume_state_session_dir,
-                                    turn=resume_session_turn,
-                                    response_json_repair=response_json_repair,
-                                )
-                            )
-                            task = expand_prompt_names(
-                                reused_shell_turn.task,
-                                prompt_expansion_enabled,
-                            )
                     elif patch_mode:
                         if not task:
                             raise ValueError(
@@ -5741,7 +3311,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         log_path = LOG_DIR / f"{session_stem}.txt"
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(f"<start_time>{time.ctime(session_timestamp)} [{session_timestamp}]</start_time>\n")
-            f.write(format_log_settings(profile_config, args))
+            f.write(format_log_settings(profile_config, args, config_path))
 
     append_log = partial(
         append_session_log, log_path, enabled=log_enabled
@@ -5795,99 +3365,29 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
 
 
     if tree_mode:
-        try:
-            tree_file_paths, tree_roots = resolve_tree_file_paths(
-                args, tree_exclude_git
-            )
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-
-        tree_parallel = args.tree_parallel if args.tree_parallel is not None else 16
-        if tree_parallel < 1:
-            print("ERROR: --tree-parallel must be at least 1.", file=sys.stderr)
-            return 1
-        try:
-            if args.tree_system_prompt_file:
-                tree_system_prompts = expand_tree_prompt_values(
-                    read_tree_prompt_file(args.tree_system_prompt_file),
-                    prompt_expansion_enabled,
-                )
-            else:
-                tree_system_prompts = ({}, None, None)
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 1
-        tree_relative_paths: dict[Path, Path] = {}
-        used_relative_paths: set[Path] = set()
-        for tree_file_path in tree_file_paths:
-            relative_path = tree_result_relative_path(tree_file_path, tree_roots)
-            if relative_path in used_relative_paths:
-                print(f"ERROR: Multiple tree inputs map to the same result path: {relative_path}", file=sys.stderr)
-                return 1
-            used_relative_paths.add(relative_path)
-            tree_relative_paths[tree_file_path] = relative_path
-        if args.estimate_only:
-            tree_request_tokens = 0
-            for tree_file_path in tree_file_paths:
-                (
-                    _, estimate_system_prompt, estimate_user_prompt,
-                ) = build_tree_request_prompts(
-                    file_path=tree_file_path,
-                    task=task,
-                    tree_task_prompts=tree_task_prompts,
-                    tree_system_prompts=tree_system_prompts,
-                    system_prompt=system_prompt,
-                    linenum_system_prompt=linenum_system_prompt,
-                    add_line_numbers=add_line_numbers,
-                    max_file_size_kb=config["max_file_size_kb"],
-                    model=model,
-                    response_format=response_format,
-                    json_schema=json_schema,
-                )
-                tree_request_tokens += estimate_request_tokens(
-                    model=model,
-                    system_prompt=estimate_system_prompt,
-                    user_prompt=estimate_user_prompt,
-                )
-            print(tree_request_tokens)
-            return 0
-        tree_session_stem = session_stem
-        SESSION_NAME = tree_session_stem
-        tree_session_dir = APP_DIR / "trees" / tree_session_stem
-        tree_state_session_dir = STATE_DIR / tree_session_stem
-        combined_tree_path = tree_session_dir / f"{tree_session_stem}.md"
-        try:
-            tree_session_dir.mkdir(parents=True, exist_ok=True)
-            tree_state_session_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as exc:
-            print(f"ERROR: Failed to create tree output/state directory {tree_session_dir}: {exc}", file=sys.stderr)
-            return 1
-        max_file_size_kb = config["max_file_size_kb"]
         return run_tree_mode(
-            file_paths=tree_file_paths,
-            relative_paths=tree_relative_paths,
+            args=args,
+            services=TREE_SERVICES,
             task=task,
             tree_task_prompts=tree_task_prompts,
-            tree_system_prompts=tree_system_prompts,
             system_prompt=system_prompt,
             linenum_system_prompt=linenum_system_prompt,
             add_line_numbers=add_line_numbers,
-            max_file_size_kb=max_file_size_kb,
-            tree_parallel=tree_parallel,
+            max_file_size_kb=config["max_file_size_kb"],
             token_limit=token_limit,
             model_settings=model_settings,
             response_format=response_format,
             json_schema=json_schema,
             token_cost=token_cost,
             print_reasoning=print_reasoning,
-            tree_session_dir=tree_session_dir,
-            state_session_dir=tree_state_session_dir,
-            combined_tree_path=combined_tree_path,
+            session_stem=session_stem,
+            state_session_dir=state_session_dir,
             log_enabled=log_enabled,
             log_path=log_path,
             cumulative_stats=cumulative_stats,
-            tree_session_stem=tree_session_stem,
+            expand_prompt=partial(
+                expand_prompt_names, enabled=prompt_expansion_enabled
+            ),
             initial_state_turn=state_turn,
             agent_backup=agent_backup,
             image_urls=image_urls,
@@ -6166,15 +3666,45 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             return 0
         return run_agent_mode(agent_settings)
 
-    resume_reused_shell_turn = (
-        shell_mode
-        and args.noninteractive
-        and reused_shell_turn is not None
-    )
-    complete_reused_shell_turn_after_execution = (
-        resume_reused_shell_turn
-        and shell_revision_task is not None
-    )
+    if shell_mode:
+        return run_shell_mode(
+            args=args,
+            services=SHELL_SERVICES,
+            settings=ModelRequestSettings(
+                model_settings, token_limit, token_cost
+            ),
+            task=task,
+            task_file_prompt=task_file_prompt,
+            base_full_system_prompt=base_full_system_prompt,
+            full_system_prompt=full_system_prompt,
+            user_prompt=user_prompt,
+            context=context,
+            state_session_dir=state_session_dir,
+            initial_state_turn=state_turn,
+            file_paths=file_paths,
+            contain=contain,
+            shell_networking=shell_networking,
+            shell_timeout=shell_timeout,
+            shell_trace=shell_trace,
+            print_reasoning=print_reasoning,
+            suppress_response_output=suppress_response_output,
+            cumulative_stats=cumulative_stats,
+            append_log=append_log,
+            log_response_stats=log_model_response_stats,
+            expand_prompt=partial(
+                expand_prompt_names, enabled=prompt_expansion_enabled
+            ),
+            reused_shell_turn=reused_shell_turn,
+            shell_revision_task=shell_revision_task,
+            resumed=resume_session_name is not None,
+            initial_reasoning_items=reasoning_items,
+            before_turn=(
+                agent_backup.run_if_due
+                if agent_backup is not None
+                else None
+            ),
+            image_urls=image_urls,
+        )
 
     request_tokens = estimate_request_tokens(
         model=model,
@@ -6185,7 +3715,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         print(request_tokens)
         return 0
 
-    if not resume_reused_shell_turn and request_tokens > token_limit:
+    if request_tokens > token_limit:
         print(f"ERROR: Estimated input token count ({request_tokens}) exceeds token limit ({token_limit})", file=sys.stderr)
         return 1
 
@@ -6197,8 +3727,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         request_system_prompt: str,
         request_user_prompt: str,
         *,
-        response_format_override: str | None = None,
-        json_schema_override: dict[str, Any] | None = None,
         request_tokens: int | None = None,
         stream: bool = False,
     ) -> tuple[str, str]:
@@ -6208,8 +3736,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             agent_backup.run_if_due()
         current_turn = state_turn if state_enabled else None
         stats_prefix = (
-            "request_type=shell" if shell_mode
-            else "request_type=patch" if patch_mode
+            "request_type=patch" if patch_mode
             else "request_type=ask" if ask_mode
             else "request_type=task"
         )
@@ -6249,16 +3776,8 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                 def request_response() -> tuple[str, Any]:
                     response_obj, response = request.call(
                         image_urls=image_urls,
-                        response_format=(
-                            response_format
-                            if response_format_override is None
-                            else response_format_override
-                        ),
-                        json_schema=(
-                            json_schema
-                            if response_format_override is None
-                            else json_schema_override
-                        ),
+                        response_format=response_format,
+                        json_schema=json_schema,
                         stream=stream,
                         emit=stream_sink,
                         retry=0,
@@ -6278,21 +3797,11 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                         not stream_output_emitted and _is_openai_temp_error(exc)
                     ),
                 )
-                if shell_mode:
-                    parse_shell_response(
-                        response,
-                        response_json_repair,
-                        followup=json_schema_override is SHELL_FOLLOWUP_SCHEMA,
-                    )
-                elif patch_mode:
+                if patch_mode:
                     patch_session.build_changes(
                         parse_json_response(response, response_json_repair)
                     )
-                elif (
-                    response_format
-                    if response_format_override is None
-                    else response_format_override
-                ) in ("json", "schema"):
+                elif response_format in ("json", "schema"):
                     parse_json_response(response, response_json_repair)
                 reasoning, response_reasoning_items = request.complete(
                     response_obj, response
@@ -6308,383 +3817,16 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         state_turn_path = request.turn_dir
         return response, reasoning
 
-    if resume_reused_shell_turn:
-        result = reused_shell_turn.response
-        reasoning = reused_shell_turn.reasoning
-        try:
-            if agent_backup is not None:
-                agent_backup.run_if_due()
-            state_turn_path = start_state_turn(
-                state_session_dir,
-                state_turn,
-                full_system_prompt,
-                task,
-                file_paths=file_paths,
-            )
-            parse_shell_response(result, response_json_repair, followup=None)
-            reused_request = read_optional_state_artifact(
-                reused_shell_turn.turn_dir / "request"
-            )
-            if reused_request is not None:
-                write_state_artifact(
-                    state_turn_path,
-                    "request",
-                    reused_request,
-                )
-            if reused_shell_turn.shell_output is not None:
-                write_state_artifact(
-                    state_turn_path,
-                    "response_shell_output_0",
-                    reused_shell_turn.shell_output,
-                )
-            complete_state_turn(
-                state_turn_path, reasoning, result, reasoning_items
-            )
-            state_turn += 1
-        except Exception as exc:
-            if state_turn_path is not None:
-                append_state_response_error(state_turn_path, exc)
-            print(
-                f"ERROR: Failed to save resumed shell turn: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        reused_request_characters = (
-            len(reused_request) if reused_request is not None else 0
-        )
-        reused_request_tokens = (
-            len(token_encoding_for_model(model).encode(reused_request))
-            if reused_request is not None
-            else 0
-        )
-        append_log(
-            f"<resumed_shell_turn path={quote_tag_attribute(reused_shell_turn.turn_dir)}>\n"
-        )
-        if reused_request is not None:
-            reused_record = RecordedModelTurn(
-                ModelRequestSettings(model_settings, token_limit, None),
-                cumulative_stats,
-                append_log,
-                turn=int(state_turn_path.name),
-                prefix="request_type=shell reused=true",
-                request_text=reused_request,
-                request_tokens=reused_request_tokens,
-                request_characters=reused_request_characters,
-            )
-            reused_record.log_request()
-        else:
-            append_log(
-                "<request_unavailable>Saved shell turn has no request text.</request_unavailable>\n"
-            )
-        append_log(format_model_response_log(result, reasoning))
-        log_model_response_stats(
-            format_response_stats(
-                request_characters=reused_request_characters,
-                request_tokens=reused_request_tokens,
-                processing_time=0.0,
-                response_text=result,
-                cumulative_stats=cumulative_stats,
-                turn=int(state_turn_path.name),
-                prefix="request_type=shell reused=true",
-            )
-        )
-        append_log("</resumed_shell_turn>\n")
-    else:
-        try:
-            result, reasoning = request_model_turn(
-                full_system_prompt,
-                user_prompt,
-                request_tokens=request_tokens,
-                stream=stream_enabled,
-            )
-        except Exception as exc:
-            report_request_error(exc)
-            return 1
-
-
-    shell_turn_history: list[ShellTurn] = []
-    archived_shell_turns: list[ShellTurn] = []
-    pending_reused_shell_output = (
-        reused_shell_turn.shell_output
-        if resume_reused_shell_turn and reused_shell_turn is not None
-        else None
-    )
-
-    def request_shell_revision(
-        revision_task: str,
-        shell_commands: list[ShellStep],
-    ) -> tuple[str, str]:
-        nonlocal task, full_system_prompt
-        previous_task = task
-        if task_file_prompt is None:
-            task = expand_prompt_names(revision_task, prompt_expansion_enabled)
-        else:
-            task_file_prompt.text = revision_task
-            task = task_file_prompt.read()
-        full_system_prompt, revision_user_prompt = build_request_prompts(
-            system_prompt=base_full_system_prompt,
-            task=task,
-            context=context,
-            response_format=response_format,
-            json_schema=json_schema,
-            additional_prompt=(
-                '<shell_revision>\n'
-                f'<previous_task>\n{previous_task}\n</previous_task>\n'
-                '<previous_commands>\n'
-                f'{format_shell_commands(shell_commands, include_reasons=False)}\n'
-                '</previous_commands>\n'
-                '</shell_revision>'
-            ),
-            additional_instructions=(
-                "Use the `<previous_task>` and `<previous_commands>` with the "
-                "provided updated user instructions; keep everything as-is that "
-                "was not changed by the updated user instructions."
-            ),
-        )
-        return request_model_turn(
+    try:
+        result, reasoning = request_model_turn(
             full_system_prompt,
-            revision_user_prompt,
+            user_prompt,
+            request_tokens=request_tokens,
+            stream=stream_enabled,
         )
-
-    def request_shell_followup(
-        shell_output: str,
-        shell_commands: list[ShellStep],
-    ) -> tuple[str, str]:
-        nonlocal task
-        if task_file_prompt is not None:
-            task = task_file_prompt.read()
-        followup_schema = SHELL_FOLLOWUP_SCHEMA
-        shell_turn_history.append(
-            ShellTurn(
-                commands=tuple(shell_commands),
-                output=limit_shell_output_for_context(
-                    shell_output,
-                    model,
-                    token_limit,
-                ),
-            )
-        )
-
-        def build_followup_request(
-            history: list[ShellTurn],
-        ) -> tuple[str, str, int]:
-            followup_system_prompt, followup_user_prompt = build_shell_followup_prompts(
-                system_prompt=base_full_system_prompt,
-                task=task,
-                shell_output=history,
-                json_schema=followup_schema,
-                shell_command_archive=archived_shell_turns,
-            )
-            return (
-                followup_system_prompt,
-                followup_user_prompt,
-                estimate_request_tokens(
-                    model=model,
-                    system_prompt=followup_system_prompt,
-                    user_prompt=followup_user_prompt,
-                ),
-            )
-
-        while True:
-            (
-                followup_system_prompt, followup_user_prompt,
-                followup_request_tokens,
-            ) = build_followup_request(shell_turn_history)
-            if followup_request_tokens <= token_limit:
-                break
-            if len(shell_turn_history) > 1:
-                removed_turn = shell_turn_history.pop(0)
-                if removed_turn.commands:
-                    archived_shell_turns.append(removed_turn)
-                continue
-            if archived_shell_turns:
-                archived_shell_turns.pop(0)
-                continue
-            current_turn = shell_turn_history[-1]
-
-            def estimate_shell_context_tokens(output: str) -> int:
-                candidate_history = [
-                    *shell_turn_history[:-1],
-                    replace(current_turn, output=output),
-                ]
-                return build_followup_request(candidate_history)[2]
-
-            empty_request_tokens = estimate_shell_context_tokens("")
-            if empty_request_tokens > token_limit:
-                raise ValueError(
-                    f'Estimated shell follow-up input token count '
-                    f'({empty_request_tokens}) exceeds token limit '
-                    f'({token_limit})'
-                )
-            shell_turn_history[-1] = replace(
-                current_turn,
-                output=limit_shell_output_for_context(
-                    shell_output,
-                    model,
-                    token_limit,
-                    estimate_context_tokens=estimate_shell_context_tokens,
-                ),
-            )
-        return request_model_turn(
-            followup_system_prompt,
-            followup_user_prompt,
-            response_format_override="schema",
-            json_schema_override=followup_schema,
-            request_tokens=followup_request_tokens,
-        )
-
-    if shell_mode:
-        try:
-            shell_steps, session_reason = parse_shell_response(
-                str(result or ''),
-                response_json_repair,
-                followup=None if resume_reused_shell_turn else False,
-            )
-            if session_reason is not None:
-                return emit_response_output(
-                    session_reason,
-                    reasoning=reasoning,
-                    print_reasoning=print_reasoning,
-                    suppress_response_output=suppress_response_output,
-                    output_file_path=args.output_file,
-                )
-        except Exception as exc:
-            print(f'ERROR: Failed to parse shell command manifest: {exc}', file=sys.stderr)
-            return 1
-        shell_response_reasoning = reasoning
-        pending_shell_revision_task = shell_revision_task
-        while True:
-            pending_revision = pending_shell_revision_task is not None
-            if pending_revision:
-                review_action = 'edit'
-                revision_task = pending_shell_revision_task
-                pending_shell_revision_task = None
-            else:
-                review_action, revision_task = review_shell_commands(
-                    shell_steps,
-                    accept_noninteractive=resume_reused_shell_turn,
-                )
-            if review_action == 'edit':
-                pending_reused_shell_output = None
-                if revision_task is None:
-                    try:
-                        revision_task = edit_tool_revision_task(
-                            format_shell_commands(shell_steps, include_reasons=False),
-                            task,
-                        )
-                    except Exception as exc:
-                        print(
-                            f'ERROR: Failed to edit shell revision: {exc}',
-                            file=sys.stderr,
-                        )
-                        continue
-                if not revision_task and not (
-                    pending_revision and task_file_prompt is not None
-                ):
-                    continue
-                try:
-                    result, shell_response_reasoning = request_shell_revision(
-                        revision_task,
-                        shell_steps,
-                    )
-                except Exception as exc:
-                    report_request_error(exc)
-                    return 1
-                try:
-                    shell_steps, _ = parse_shell_response(
-                        str(result or ''), response_json_repair
-                    )
-                except Exception as exc:
-                    print(
-                        f'ERROR: Failed to parse shell command manifest: {exc}',
-                        file=sys.stderr,
-                    )
-                    return 1
-                continue
-            if review_action == 'save':
-                return emit_response_output(
-                    str(result or ''),
-                    reasoning=shell_response_reasoning,
-                    print_reasoning=print_reasoning,
-                    suppress_response_output=suppress_response_output,
-                    output_file_path=args.output_file,
-                )
-            if review_action != 'accept':
-                if VERBOSE:
-                    print('Aborted.', file=sys.stderr)
-                return 0
-            shell_output_is_new = pending_reused_shell_output is None
-            if shell_output_is_new:
-                shell_output = execute_shell_commands(
-                    shell_steps,
-                    shell_timeout,
-                    contain=contain,
-                    shell_networking=shell_networking,
-                    shell_trace=shell_trace,
-                    turn_dir=state_turn_path,
-                )
-            else:
-                shell_output = pending_reused_shell_output
-                pending_reused_shell_output = None
-            append_log(
-                f"<shell_execution reused='{str(not shell_output_is_new).lower()}'>\n"
-                f"{shell_output}\n"
-                "</shell_execution>\n"
-            )
-            if shell_output_is_new and state_turn_path is not None:
-                try:
-                    write_state_artifact(
-                        state_turn_path,
-                        "response_shell_output_0",
-                        shell_output,
-                    )
-                except Exception as exc:
-                    print(f"ERROR: Failed to save shell output: {exc}", file=sys.stderr)
-                    return 1
-
-            if VERBOSE:
-                print("<shell_execution>", file=sys.stderr)
-                print(shell_output, file=sys.stderr)
-                print("</shell_execution>", file=sys.stderr)
-            if (
-                resume_session_name is not None
-                and (
-                    not resume_reused_shell_turn
-                    or complete_reused_shell_turn_after_execution
-                )
-            ):
-                return emit_response_output(
-                    "Shell command turn completed.",
-                    reasoning=shell_response_reasoning,
-                    print_reasoning=print_reasoning,
-                    suppress_response_output=suppress_response_output,
-                    output_file_path=args.output_file,
-                )
-            try:
-                result, followup_reasoning = request_shell_followup(
-                    shell_output,
-                    shell_steps,
-                )
-            except Exception as exc:
-                report_request_error(exc)
-                return 1
-            try:
-                next_shell_steps, session_reason = parse_shell_response(
-                    result, response_json_repair, followup=True
-                )
-            except Exception as exc:
-                print(f"ERROR: Failed to parse shell follow-up response: {exc}", file=sys.stderr)
-                return 1
-            if session_reason is None:
-                shell_steps = next_shell_steps
-                continue
-            return emit_response_output(
-                session_reason,
-                reasoning=followup_reasoning,
-                print_reasoning=print_reasoning,
-                suppress_response_output=suppress_response_output,
-                output_file_path=args.output_file,
-            )
+    except Exception as exc:
+        report_request_error(exc)
+        return 1
 
     if patch_mode:
         def request_patch_turn(
