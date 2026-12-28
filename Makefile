@@ -1,20 +1,21 @@
 MAKEFLAGS    += --silent
 
-PROGRAM      ?= mince
-SOURCE       ?= mince
-CONTAIN_PROGRAM ?= mince-contain
-CONTAIN_SOURCE  ?= mince-contain
+OLD_PROGRAM  ?= mince
+PROGRAM      ?= mce
+SOURCE       ?= mce
+CONTAIN_PROGRAM ?= mcec
+CONTAIN_SOURCE  ?= mcec
 PYTHON       ?= python3
 SUDO         ?= sudo
 
 USER_PREFIX  := $(HOME)/.local
-USER_DIR     := $(USER_PREFIX)/share/$(PROGRAM)
+USER_DIR     := $(USER_PREFIX)/share/$(OLD_PROGRAM)
 USER_BIN     := $(USER_PREFIX)/bin
 USER_LAUNCH  := $(USER_BIN)/$(PROGRAM)
 USER_CONTAIN_LAUNCH := $(USER_BIN)/$(CONTAIN_PROGRAM)
 USER_VENV    := $(USER_DIR)/.venv
 
-GLOBAL_DIR   := /opt/$(PROGRAM)
+GLOBAL_DIR   := /opt/$(OLD_PROGRAM)
 GLOBAL_BIN   := /usr/local/bin
 GLOBAL_LAUNCH:= $(GLOBAL_BIN)/$(PROGRAM)
 GLOBAL_CONTAIN_LAUNCH := $(GLOBAL_BIN)/$(CONTAIN_PROGRAM)
@@ -65,16 +66,17 @@ install-user:
 	fi; \
 	"$(USER_VENV)/bin/python" -m pip install --disable-pip-version-check -r requirements.txt; \
 	$(call install-mcelibs,$(USER_VENV)); \
+	rm -f "$(USER_LAUNCH)" "$(USER_CONTAIN_LAUNCH)" "$(USER_BIN)/mince" "$(USER_BIN)/mince-contain" "$(USER_BIN)/mincec" "$(USER_DIR)/mince" "$(USER_DIR)/mince-contain"; \
 	printf '%s\n' '#!/bin/sh' 'exec "$(USER_VENV)/bin/python" "$(USER_DIR)/$(PROGRAM)" "$$@"' > "$(USER_LAUNCH)"; \
 	chmod 755 "$(USER_LAUNCH)"; \
 	printf '%s\n' '#!/bin/sh' 'exec "$(USER_VENV)/bin/python" "$(USER_DIR)/$(CONTAIN_PROGRAM)" "$$@"' > "$(USER_CONTAIN_LAUNCH)"; \
 	chmod 755 "$(USER_CONTAIN_LAUNCH)"; \
-	ln -sfn "$(PROGRAM)" "$(USER_BIN)/mce"; \
-	ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mcec"; \
+	ln -sfn "$(PROGRAM)" "$(USER_BIN)/mince"; \
+	ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mince-contain"; \
 	ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mincec"
 
 uninstall-user:
-	@rm -f "$(USER_LAUNCH)" "$(USER_CONTAIN_LAUNCH)" "$(USER_BIN)/mce" "$(USER_BIN)/mcec" "$(USER_BIN)/mincec"; \
+	@rm -f "$(USER_LAUNCH)" "$(USER_CONTAIN_LAUNCH)" "$(USER_BIN)/mince" "$(USER_BIN)/mince-contain" "$(USER_BIN)/mincec"; \
 	rm -rf "$(USER_DIR)"; \
 	rm -rf "$(HOME)/.local/state/$(PROGRAM)"
 
@@ -96,12 +98,13 @@ update-user:
 		fi; \
 		"$(USER_VENV)/bin/python" -m pip install --disable-pip-version-check --upgrade -q -r requirements.txt; \
 		$(call install-mcelibs,$(USER_VENV)); \
+		rm -f "$(USER_LAUNCH)" "$(USER_CONTAIN_LAUNCH)" "$(USER_BIN)/mince" "$(USER_BIN)/mince-contain" "$(USER_BIN)/mincec" "$(USER_DIR)/mince" "$(USER_DIR)/mince-contain"; \
 		printf '%s\n' '#!/bin/sh' 'exec "$(USER_VENV)/bin/python" "$(USER_DIR)/$(PROGRAM)" "$$@"' > "$(USER_LAUNCH)"; \
 		chmod 755 "$(USER_LAUNCH)"; \
 		printf '%s\n' '#!/bin/sh' 'exec "$(USER_VENV)/bin/python" "$(USER_DIR)/$(CONTAIN_PROGRAM)" "$$@"' > "$(USER_CONTAIN_LAUNCH)"; \
 		chmod 755 "$(USER_CONTAIN_LAUNCH)"; \
-		ln -sfn "$(PROGRAM)" "$(USER_BIN)/mce"; \
-		ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mcec"; \
+		ln -sfn "$(PROGRAM)" "$(USER_BIN)/mince"; \
+		ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mince-contain"; \
 		ln -sfn "$(CONTAIN_PROGRAM)" "$(USER_BIN)/mincec"; \
 	fi
 
@@ -120,16 +123,17 @@ install-global:
 	fi; \
 	$(SUDO) "$(GLOBAL_VENV)/bin/python" -m pip install --disable-pip-version-check -r requirements.txt; \
 	$(call install-mcelibs,$(GLOBAL_VENV),$(SUDO)); \
+	$(SUDO) rm -f "$(GLOBAL_LAUNCH)" "$(GLOBAL_CONTAIN_LAUNCH)" "$(GLOBAL_BIN)/mince" "$(GLOBAL_BIN)/mince-contain" "$(GLOBAL_BIN)/mincec" "$(GLOBAL_DIR)/mince" "$(GLOBAL_DIR)/mince-contain"; \
 	printf '%s\n' '#!/bin/sh' 'exec "$(GLOBAL_VENV)/bin/python" "$(GLOBAL_DIR)/$(PROGRAM)" "$$@"' | $(SUDO) tee "$(GLOBAL_LAUNCH)" >/dev/null; \
 	$(SUDO) chmod 755 "$(GLOBAL_LAUNCH)"; \
 	printf '%s\n' '#!/bin/sh' 'exec "$(GLOBAL_VENV)/bin/python" "$(GLOBAL_DIR)/$(CONTAIN_PROGRAM)" "$$@"' | $(SUDO) tee "$(GLOBAL_CONTAIN_LAUNCH)" >/dev/null; \
 	$(SUDO) chmod 755 "$(GLOBAL_CONTAIN_LAUNCH)"; \
-	$(SUDO) ln -sfn "$(PROGRAM)" "$(GLOBAL_BIN)/mce"; \
-	$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mcec"; \
+	$(SUDO) ln -sfn "$(PROGRAM)" "$(GLOBAL_BIN)/mince"; \
+	$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mince-contain"; \
 	$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mincec"
 
 uninstall-global:
-	@$(SUDO) rm -f "$(GLOBAL_LAUNCH)" "$(GLOBAL_CONTAIN_LAUNCH)" "$(GLOBAL_BIN)/mce" "$(GLOBAL_BIN)/mcec" "$(GLOBAL_BIN)/mincec"; \
+	@$(SUDO) rm -f "$(GLOBAL_LAUNCH)" "$(GLOBAL_CONTAIN_LAUNCH)" "$(GLOBAL_BIN)/mince" "$(GLOBAL_BIN)/mince-contain" "$(GLOBAL_BIN)/mincec"; \
 	$(SUDO) rm -rf "$(GLOBAL_DIR)"; \
 	rm -rf "$(HOME)/.local/state/$(PROGRAM)"
 
@@ -151,12 +155,13 @@ update-global:
 		fi; \
 		$(SUDO) "$(GLOBAL_VENV)/bin/python" -m pip install --disable-pip-version-check --upgrade -q -r requirements.txt; \
 		$(call install-mcelibs,$(GLOBAL_VENV),$(SUDO)); \
+		$(SUDO) rm -f "$(GLOBAL_LAUNCH)" "$(GLOBAL_CONTAIN_LAUNCH)" "$(GLOBAL_BIN)/mince" "$(GLOBAL_BIN)/mince-contain" "$(GLOBAL_BIN)/mincec" "$(GLOBAL_DIR)/mince" "$(GLOBAL_DIR)/mince-contain"; \
 		printf '%s\n' '#!/bin/sh' 'exec "$(GLOBAL_VENV)/bin/python" "$(GLOBAL_DIR)/$(PROGRAM)" "$$@"' | $(SUDO) tee "$(GLOBAL_LAUNCH)" >/dev/null; \
 		$(SUDO) chmod 755 "$(GLOBAL_LAUNCH)"; \
 		printf '%s\n' '#!/bin/sh' 'exec "$(GLOBAL_VENV)/bin/python" "$(GLOBAL_DIR)/$(CONTAIN_PROGRAM)" "$$@"' | $(SUDO) tee "$(GLOBAL_CONTAIN_LAUNCH)" >/dev/null; \
 		$(SUDO) chmod 755 "$(GLOBAL_CONTAIN_LAUNCH)"; \
-		$(SUDO) ln -sfn "$(PROGRAM)" "$(GLOBAL_BIN)/mce"; \
-		$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mcec"; \
+		$(SUDO) ln -sfn "$(PROGRAM)" "$(GLOBAL_BIN)/mince"; \
+		$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mince-contain"; \
 		$(SUDO) ln -sfn "$(CONTAIN_PROGRAM)" "$(GLOBAL_BIN)/mincec"; \
 	fi
 

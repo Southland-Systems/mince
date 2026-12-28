@@ -42,6 +42,7 @@ from mceagent_spec import (
     AGENT_TOOL_SCHEMAS,
     BUILTIN_AGENT_CONFIG_PROFILE as BUILTIN_AGENT_CONFIG_PROFILE,
     DEFAULT_AGENT_BACKUP_INTERVAL as DEFAULT_AGENT_BACKUP_INTERVAL,
+    DEFAULT_AGENT_COMPACT_TURNS,
     DEFAULT_AGENT_CONFIG as DEFAULT_AGENT_CONFIG,
     DEFAULT_AGENT_CONTEXT_ASSIST_INTERVAL as DEFAULT_AGENT_CONTEXT_ASSIST_INTERVAL,
     DEFAULT_AGENT_CONTEXT_EXPIRES as DEFAULT_AGENT_CONTEXT_EXPIRES,
@@ -2096,12 +2097,25 @@ def build_agent_request_prompts(
     instruction_prefix: str = "",
     instruction_suffix: str = "",
     context_prefix: str = "",
+    shell_networking: bool = False,
 ) -> tuple[str, str]:
+    if current_unix_time is None:
+        current_unix_time = int(time.time())
+    current_datetime = time.strftime(
+        "%Y-%m-%dT%H:%M:%S%z", time.localtime(current_unix_time)
+    )
     instruction_text, data_prompt = build_request_prompts(
         system_prompt="", task="", context=context, response_format=response_format,
         json_schema=json_schema, additional_prompt=additional_prompt,
         current_unix_time=current_unix_time, additional_instructions=additional_instructions,
         context_prefix=join_prompt_sections(
+            f"<current_datetime>{current_datetime}</current_datetime>",
+            format_context_entry(
+                "network_availability",
+                "Shell networking (--shell-networking): "
+                f"{'enabled' if shell_networking else 'disabled'}.\n",
+                include_token_count=False,
+            ),
             context_prefix, format_loaded_content_files(context) if context is not None else ""
         ),
     )
@@ -2139,6 +2153,9 @@ def build_agent_context_window_prompts(
     refresh_summary: bool = False,
     limit_context: bool = True,
     current_turn: int | None = None,
+    compact_turns: tuple[int, int] = DEFAULT_AGENT_COMPACT_TURNS,
+    last_compaction_turn: int | None = None,
+    shell_networking: bool = False,
     tool_call_instructions: str = AGENT_TOOL_CALL_SYSTEM_PROMPT,
     task_priority_system_prompt: str = AGENT_TASK_PRIORITY_SYSTEM_PROMPT,
     summary_system_prompt: str = AGENT_SUMMARY_INSTRUCTIONS,
@@ -2179,6 +2196,7 @@ def build_agent_context_window_prompts(
             current_token_estimate=current_token_estimate, token_limit=token_limit,
             prior_token_estimates=prior_token_estimates, current_unix_time=current_unix_time,
             current_turn=current_turn, summary_request=summary_request, model=model,
+            shell_networking=shell_networking,
             tool_call_instructions=tool_call_instructions, task_priority_system_prompt=task_priority_system_prompt,
             summary_system_prompt=summary_system_prompt,
         )
@@ -2202,12 +2220,27 @@ def build_agent_context_window_prompts(
     candidates = list(agent_context_removal_candidates(
         file_contexts, turns, file_expires_in_turns, pinned_paths, pinned_turn_numbers, visible_active_context
     ))
-    compact_context = bool(candidates) and (
-        require_compaction or token_limit - request_tokens <= AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE
+    minimum_turns, maximum_turns = compact_turns
+    turns_since_compaction = (current_turn or 0) - (last_compaction_turn or 0)
+    compaction_allowed = last_compaction_turn is None or turns_since_compaction >= minimum_turns
+    compact_context = bool(candidates) and compaction_allowed and (
+        require_compaction
+        or maximum_turns > 0 and turns_since_compaction >= maximum_turns
+        or token_limit - request_tokens <= AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE
     )
-    refresh_summary = refresh_summary or request_tokens > token_limit and bool(context_summary.content)
+    refresh_summary = refresh_summary or (
+        request_tokens > token_limit and bool(context_summary.content)
+        and context_summary.generated_turn != (current_turn or 0) - 1
+    )
     if not compact_context and not refresh_summary:
         if request_tokens > token_limit:
+            if not compaction_allowed:
+                raise ValueError(
+                    f"Estimated agent input token count ({request_tokens}) exceeds "
+                    f"token limit ({token_limit}) before the minimum compaction interval "
+                    f"({minimum_turns} turns) has elapsed; reduce context, lower "
+                    "--agent-compact-turns MIN, or increase the token limit"
+                )
             raise ValueError(
                 f"Estimated agent input token count ({request_tokens}) cannot "
                 f"be reduced below token limit ({token_limit}); reduce the task "
@@ -2343,9 +2376,8 @@ def build_agent_followup_prompts(
     tool_call_instructions: str = AGENT_TOOL_CALL_SYSTEM_PROMPT,
     task_priority_system_prompt: str = AGENT_TASK_PRIORITY_SYSTEM_PROMPT,
     summary_system_prompt: str = AGENT_SUMMARY_INSTRUCTIONS,
+    shell_networking: bool = False,
 ) -> tuple[str, str]:
-    if current_unix_time is None:
-        current_unix_time = int(time.time())
     instruction_parts = [
         tool_call_instructions,
         "The `<meta_task_list>` uses `TASK_NUMBER. [TASK_STATUS] TASK` for each task, or `No tasks.` when empty.",
@@ -2381,7 +2413,8 @@ def build_agent_followup_prompts(
         task="" if summary_request else task, context=context, response_format="text",
         additional_prompt=join_prompt_sections(*additional_parts),
         additional_instructions="" if summary_request else join_prompt_sections(*instruction_parts),
-        current_unix_time=current_unix_time, instruction_prefix="" if summary_request else assist_context,
+        current_unix_time=current_unix_time, shell_networking=shell_networking,
+        instruction_prefix="" if summary_request else assist_context,
         instruction_suffix="" if summary_request else task_list_context, context_prefix=summary_context,
     )
 
@@ -2814,7 +2847,7 @@ def run_agent_profile_tool(
             response_format="schema", json_schema=response_schema, additional_prompt=worker_context,
             additional_instructions=join_prompt_sections(prompts[f"agent_profile_{profile.name}"].strip(), *schema_instructions),
             context_prefix=format_agent_context_summary(settings.context_summary, model=settings.model_settings.model),
-            current_unix_time=int(time.time()),
+            shell_networking=settings.shell_networking,
         )
         result = request_agent_model(
             settings, worker_system_prompt, worker_user_prompt, task, json_schema=response_schema,
@@ -2972,6 +3005,8 @@ def build_agent_controller_request(
         context_summary=state.context_summary, context_assist_summary=settings.context_assist_summary,
         require_compaction=settings.context_assist_require_compaction, advance_expirations=advance_expirations,
         refresh_summary=refresh_summary, limit_context=limit_context, current_turn=settings.state_turn,
+        compact_turns=settings.agent_compact_turns, last_compaction_turn=settings.last_compaction_turn,
+        shell_networking=settings.shell_networking,
         tool_call_instructions=agent_controller_tool_call_instructions(settings),
         task_priority_system_prompt=prompts["task_priority_system_prompt"], summary_system_prompt=prompts["context_summary_system_prompt"],
     )
@@ -3137,7 +3172,6 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
             write_state_meta_task_list(result.turn_dir, state.meta_task_list, "response_agent_meta_task_list")
             if request.summary_token_budget is None:
                 context_summary.expires_in_turns = max(0, context_summary.expires_in_turns - 1)
-                settings.context_assist_require_compaction = False
                 settings.pending_revision_instruction = ""
                 settings.advance_expirations = True
                 save_turn_metadata(result.turn_dir)
@@ -3149,7 +3183,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
             )
             if request.compaction is not None:
                 settings.last_compaction_turn = int(result.turn_dir.name)
-            settings.context_assist_require_compaction = False
+                settings.context_assist_require_compaction = False
             advance_expirations = refresh_summary
             settings.advance_expirations = advance_expirations
             save_turn_metadata(result.turn_dir)

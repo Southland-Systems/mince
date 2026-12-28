@@ -69,7 +69,7 @@ Run offline tests (mce must be installed)
 
 ```bash
 cd mince
-python mince-test
+python mce-test
 ```
 
 ## First run
@@ -712,7 +712,7 @@ All targets are **idempotent** – running them twice will simply refresh the ex
 
 ## Tests passed
 
-Last tested: `2026-12-21`
+Last tested: `2026-12-28`
 
 ```text
 TAP version 13

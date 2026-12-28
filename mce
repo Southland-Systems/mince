@@ -1885,6 +1885,14 @@ def parse_args() -> argparse.Namespace:
     confirmation_group.add_argument("--agent-review", action="store_true", help="Review agent tool calls and changes before execution (requires agent mode)")
     confirmation_group.add_argument("--agent-auto", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
+        "--agent-compact-turns", nargs="*", default=None, metavar="TURNS",
+        help=(
+            "Set minimum and mandatory turns between compactions as [MIN] [MAX], "
+            "separated by spaces or colons "
+            f"(default: {DEFAULT_CONFIG['agent_compact_turns']}; MAX 0 disables mandatory compaction)"
+        ),
+    )
+    parser.add_argument(
         "--agent-context-expires", nargs="+", metavar="TURNS",
         help="Set agent context expiry DEFAULT [MIN] [MAX] in turns, separated by spaces or colons "
         f"(default: {DEFAULT_CONFIG['agent_context_expires']})",
@@ -2431,6 +2439,7 @@ def disable_ask_conflicting_options(args: argparse.Namespace) -> None:
         "agent": False,
         "agent_review": False,
         "agent_auto": False,
+        "agent_compact_turns": None,
         "agent_context_expires": None,
         "agent_context_assist": None,
         "agent_prompt_assist": None,
@@ -2599,6 +2608,10 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             (
                 "--agent-prompt-assist",
                 args.agent_prompt_assist is not None,
+            ),
+            (
+                "--agent-compact-turns",
+                args.agent_compact_turns is not None,
             ),
             (
                 "--agent-context-expires",
@@ -2916,7 +2929,9 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         return 1
     agent_mode = config["agent"]
     request_prompts = (
-        build_agent_request_prompts if agent_mode else build_request_prompts
+        partial(build_agent_request_prompts, shell_networking=shell_networking)
+        if agent_mode
+        else build_request_prompts
     )
     agent_context_expires = (
         config["agent_context_expires"]
@@ -3517,9 +3532,6 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             task=task,
             context=context,
             response_format="text",
-            current_unix_time=(
-                int(time.time()) if agent_mode else None
-            ),
         )
         plan_request_tokens = estimate_request_tokens(
             model=model,

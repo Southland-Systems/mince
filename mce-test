@@ -6771,21 +6771,36 @@ class OfflineTests:
         )
         state = self.home / ".local/state/mince"
         require(
-            shlex.split(properties["ReadWritePaths"]) == [str(state)]
+            shlex.split(properties["ReadWritePaths"])
+            == [str(self.work.resolve()), str(state)]
             and "PrivateNetwork" not in properties
             and "RestrictAddressFamilies" not in properties
             and "RuntimeMaxSec" not in properties
             and contained_arguments(command) == ["mince", *arguments],
             "default containment grants, networking, timeout, or argument forwarding were incorrect",
         )
+        read_only_current = self.contain_command(
+            "--contain-write-current", "off", *arguments, cwd=self.work,
+        )
+        require(
+            shlex.split(systemd_properties(read_only_current)["ReadWritePaths"])
+            == [str(state)]
+            and contained_arguments(read_only_current) == ["mince", *arguments],
+            "disabling current-directory writes retained the default grant or changed argument forwarding",
+        )
         stopped = self.contain_command(
-            "--task", task, "--", "--contain-home", "invalid", "-W", "missing",
-            cwd=self.work,
+            "--task", task, "--", "--contain-home", "invalid",
+            "--contain-write-current", "off", "-W", "missing", cwd=self.work,
         )
         require(
             contained_arguments(stopped)
-            == ["mince", "--task", task, "--contain-home", "invalid", "-W", "missing"]
-            and systemd_properties(stopped)["ProtectHome"] == "read-only",
+            == [
+                "mince", "--task", task, "--contain-home", "invalid",
+                "--contain-write-current", "off", "-W", "missing",
+            ]
+            and systemd_properties(stopped)["ProtectHome"] == "read-only"
+            and shlex.split(systemd_properties(stopped)["ReadWritePaths"])
+            == [str(self.work.resolve()), str(state)],
             "wrapper separator did not stop containment option parsing",
         )
 
@@ -6927,7 +6942,9 @@ class OfflineTests:
         mapped_override.write_text("Mapped source fixture\n", encoding="utf-8")
         override = destination / mapped_override.name
         override.write_text("Explicit host fixture\n", encoding="utf-8")
+        # Keep the mapped parent read-only; only the explicit child grants may write.
         command = self.contain_command(
+            "--contain-write-current", "off",
             "--contain-working-directory", destination,
             "--contain-bind-read-only", source, destination,
             "--contain-write-path", covered.name,
@@ -6945,12 +6962,12 @@ class OfflineTests:
             and bindings.index(parent_binding) < bindings.index(str(override)),
             "visibility bindings replaced a mapped work directory, duplicated a covered grant, or hid an explicit override",
         )
+        writable = shlex.split(properties["ReadWritePaths"])
         require(
             f"--working-directory={destination.resolve()}" in command
             and str(destination) in shlex.split(properties["ReadOnlyPaths"])
-            and {str(covered), str(override)}.issubset(
-                shlex.split(properties["ReadWritePaths"])
-            )
+            and str(destination) not in writable
+            and {str(covered), str(override)}.issubset(writable)
             and covered.is_symlink()
             and covered.read_text(encoding="utf-8") == "Covered source fixture\n"
             and mapped_override.read_text(encoding="utf-8") == "Mapped source fixture\n"
@@ -6975,7 +6992,10 @@ class OfflineTests:
             )
             require(
                 contained_arguments(command)
-                == ["mince", "--task", task, "--contain", writable.name, str(other), *modes, "--quiet"]
+                == [
+                    "mince", "--task", task, "--contain",
+                    ".", writable.name, str(other), *modes, "--quiet",
+                ]
                 and systemd_properties(command)["PrivateDevices"] == "no"
                 and systemd_properties(command)["RestrictNamespaces"] == "yes",
                 "nested containment did not forward write grants exactly once before the first mode option",
@@ -6990,7 +7010,24 @@ class OfflineTests:
                 and systemd_properties(command)["PrivateDevices"] == "yes",
                 "disabled or overridden modes unexpectedly enabled nested containment",
             )
-        empty = self.contain_command("--shell", cwd=self.work)
+        default = self.contain_command("--shell", cwd=self.work)
+        require(
+            contained_arguments(default) == ["mince", "--contain", ".", "--shell"],
+            "nested shell containment omitted the default working-directory grant",
+        )
+        # Disabling the implicit grant must not discard an earlier explicit grant.
+        explicit_only = self.contain_command(
+            "-W", writable.name, "--contain-write-current", "off",
+            "--shell", cwd=self.work,
+        )
+        require(
+            contained_arguments(explicit_only)
+            == ["mince", "--contain", writable.name, "--shell"],
+            "disabling current-directory writes discarded or changed an explicit nested grant",
+        )
+        empty = self.contain_command(
+            "--contain-write-current", "off", "--shell", cwd=self.work,
+        )
         require(
             contained_arguments(empty) == ["mince", "--contain", "--shell"],
             "nested shell containment without grants omitted the empty containment option",
@@ -7513,15 +7550,30 @@ class OfflineTests:
             )
             expected = ["mince", *arguments, "--print-default-config"]
             mode_index = expected.index("--agent")
-            expected[mode_index:mode_index] = ["--contain", *([str(backup)] if backup is not None else [])]
+            backup_grants = [str(backup)] if backup is not None else []
+            expected[mode_index:mode_index] = ["--contain", ".", *backup_grants]
             writable = shlex.split(systemd_properties(command)["ReadWritePaths"])
             require(
                 contained_arguments(command) == expected
-                and set(writable) == {str(state), *([str(backup)] if backup is not None else [])}
+                and set(writable) == {str(project.resolve()), str(state), *backup_grants}
                 and (backup is None or backup.is_dir())
                 and systemd_properties(command)["PrivateDevices"] == "no",
-                "containment did not create, grant, or forward the selected backup directory exactly once",
+                "default working-directory or selected backup containment grants were incorrect",
             )
+        without_current = self.contain_command(
+            "--contain-working-directory", project, "--contain-write-current", "off",
+            "--agent", "--agent-backup", custom, "--print-default-config",
+        )
+        require(
+            contained_arguments(without_current) == [
+                "mince", "--contain", str(custom), "--agent",
+                "--agent-backup", str(custom), "--print-default-config",
+            ]
+            and set(shlex.split(systemd_properties(without_current)["ReadWritePaths"]))
+            == {str(state), str(custom)},
+            "disabling current-directory writes dropped the backup grant or retained the implicit grant",
+        )
+
         inside = project / "inside-backup"
         inside.mkdir()
         regular = self.work / "contain-backup-file.txt"
@@ -7548,10 +7600,11 @@ class OfflineTests:
         )
         require(
             len(contained_arguments(command)) == 1
-            and shlex.split(systemd_properties(command)["ReadWritePaths"]) == [str(state)]
+            and shlex.split(systemd_properties(command)["ReadWritePaths"])
+            == [str(project.resolve()), str(state)]
             and systemd_properties(command)["PrivateDevices"] == "yes"
             and not missing.exists(),
-            "shell selection interpreted ignored Mince backup arguments or granted an unused destination",
+            "shell selection interpreted ignored Mince backup arguments or changed the default writable grants",
         )
 
     def close(self) -> None:

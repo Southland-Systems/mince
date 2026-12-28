@@ -82,8 +82,8 @@ AGENT_CONTEXT_ASSIST_SYSTEM_PROMPT = (
     "viable options, including targeted corrections, changing strategy, "
     "and adjusting context retention, are untenable. Finding a loop or "
     "error alone is not sufficient; normally set it to false. Compaction "
-    "discards context details and must occur before the controller's next "
-    "action when required. Explain why alternatives are untenable in `summary`. "
+    "discards context details and is deferred until the configured minimum "
+    "compaction interval permits it. Explain why alternatives are untenable in `summary`. "
     "Set `clear_stale_summary` to true when `<agent_context_summary>` contains "
     "obsolete or contradicted guidance; otherwise set it to false. Explain "
     "the evidence in `summary`. Any newer context summary is retained. "
@@ -269,6 +269,7 @@ AGENT_TOOL_CALL_SYSTEM_PROMPTS: dict[str, str] = {
 AGENT_TOOL_CALL_SYSTEM_PROMPT = "\n\n".join(
     AGENT_TOOL_CALL_SYSTEM_PROMPTS.values()
 )
+DEFAULT_AGENT_COMPACT_TURNS = (5, 0)
 DEFAULT_AGENT_CONTEXT_EXPIRES = (24, 12, 48)
 DEFAULT_AGENT_CONTEXT_ASSIST_INTERVAL = 0
 DEFAULT_AGENT_PROMPT_ASSIST_INTERVAL = 0
@@ -279,6 +280,7 @@ DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "agent_backup_interval": DEFAULT_AGENT_BACKUP_INTERVAL,
     "agent_context_assist": DEFAULT_AGENT_CONTEXT_ASSIST_INTERVAL,
     "agent_prompt_assist": DEFAULT_AGENT_PROMPT_ASSIST_INTERVAL,
+    "agent_compact_turns": " ".join(str(value) for value in DEFAULT_AGENT_COMPACT_TURNS),
     "agent_context_expires": " ".join(str(value) for value in DEFAULT_AGENT_CONTEXT_EXPIRES),
 }
 BUILTIN_AGENT_CONFIG_PROFILE: dict[str, Any] = {
@@ -338,6 +340,35 @@ def normalize_agent_assist(
     ))
 
 
+def parse_agent_compact_turns(value: Any) -> tuple[int, int]:
+    from mceconfig import parse_retry_count, split_config_values
+
+    if value is None:
+        return DEFAULT_AGENT_COMPACT_TURNS
+    parts = (
+        split_config_values(value, split_items=True)
+        if isinstance(value, (str, list, tuple))
+        else [value]
+    )
+    if len(parts) > 2:
+        raise ValueError("agent_compact_turns requires [MIN] [MAX]")
+    try:
+        numbers = [parse_retry_count(part) for part in parts]
+    except ValueError as exc:
+        raise ValueError(
+            "agent_compact_turns values must be non-negative integers"
+        ) from exc
+    minimum = numbers[0] if numbers else DEFAULT_AGENT_COMPACT_TURNS[0]
+    maximum = numbers[1] if len(numbers) > 1 else DEFAULT_AGENT_COMPACT_TURNS[1]
+    if maximum and maximum < minimum:
+        raise ValueError("agent_compact_turns requires MIN <= MAX or MAX = 0")
+    return minimum, maximum
+
+
+def normalize_agent_compact_turns(value: Any) -> str:
+    return " ".join(str(number) for number in parse_agent_compact_turns(value))
+
+
 def parse_agent_context_expires(value: Any) -> tuple[int, int, int]:
     return parse_context_expires(
         value, DEFAULT_AGENT_CONTEXT_EXPIRES, "agent_context_expires"
@@ -360,6 +391,7 @@ def agent_config_parsers(
             )
             for name in ("agent_context_assist", "agent_prompt_assist")
         },
+        "agent_compact_turns": parse_agent_compact_turns,
         "agent_context_expires": parse_agent_context_expires,
     }
 
@@ -375,6 +407,7 @@ def agent_config_assignment_parsers(
             )
             for name in ("agent_context_assist", "agent_prompt_assist")
         },
+        "agent_compact_turns": normalize_agent_compact_turns,
         "agent_context_expires": normalize_agent_context_expires,
     }
 
@@ -1348,6 +1381,7 @@ class AgentRunSettings:
     shell_trace: bool = False
     agent_profiles: tuple[AgentProfile, ...] = ()
     agent_profile_default: AgentProfile | None = None
+    agent_compact_turns: tuple[int, int] = DEFAULT_AGENT_COMPACT_TURNS
     agent_context_expires: tuple[int, int, int] = DEFAULT_AGENT_CONTEXT_EXPIRES
     patch_suffix_argument_provided: bool = False
     pinned_file_paths: tuple[str, ...] = ()
@@ -2042,7 +2076,10 @@ def validate_agent_options(args: argparse.Namespace, enabled: bool) -> None:
     for name in ("agent_review", "agent_auto"):
         if getattr(args, name):
             raise ValueError(f"--{name.replace('_', '-')} requires agent mode")
-    for name in ("agent_context_expires", "agent_context_assist", "agent_prompt_assist", "agent_hook_context"):
+    for name in (
+        "agent_compact_turns", "agent_context_expires",
+        "agent_context_assist", "agent_prompt_assist", "agent_hook_context",
+    ):
         if getattr(args, name) is not None:
             raise ValueError(f"--{name.replace('_', '-')} requires --agent")
 
@@ -2097,6 +2134,7 @@ def prepare_agent_run_settings(
     settings = AgentRunSettings(
         services=services, **options, agent_auto=not args.agent_review,
         agent_profiles=selected_profiles, agent_profile_default=default_profile,
+        agent_compact_turns=config["agent_compact_turns"],
         agent_context_expires=config["agent_context_expires"],
         agent_context_assist=config["agent_context_assist"][0], agent_context_assist_settings=assist_settings["context"],
         agent_prompt_assist=config["agent_prompt_assist"][0], agent_prompt_assist_settings=assist_settings["prompt"],

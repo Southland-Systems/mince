@@ -2156,6 +2156,10 @@ def init_config_interactive(
                 "In-memory prompt reviews: INTERVAL [PROFILE] [REASONING] [MODEL]; "
                 "0 or off disables them. PROFILE selects a configuration profile."
             ),
+            "agent_compact_turns": (
+                "Minimum and mandatory turns between compactions: [MIN] [MAX], separated by spaces or colons. "
+                "Defaults: 5 0; MAX 0 disables mandatory compaction."
+            ),
             "agent_context_expires": "Agent context expiry: DEFAULT [MIN] [MAX] turns, separated by spaces or colons.",
             "line_numbers": "Prefix context files with line numbers; recommended on.",
             "prompt_expansion": "Expand ^^promptname^^ references found in prompts.",
@@ -2267,7 +2271,8 @@ def init_config_interactive(
                 return normalize_agent_context_expires(value)
             if (
                 field.name in (
-                    "agent_backup", "agent_context_assist", "agent_prompt_assist",
+                    "agent_backup", "agent_compact_turns",
+                    "agent_context_assist", "agent_prompt_assist",
                     "files", "task_files", "images", "token_cost",
                 )
                 and isinstance(value, (list, tuple))
