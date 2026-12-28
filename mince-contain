@@ -63,6 +63,7 @@ class Binding:
 class WrapperOptions:
     read_paths: list[str] = field(default_factory=list)
     write_paths: list[str] = field(default_factory=list)
+    write_current: bool = True
     read_only_bindings: list[tuple[str, str]] = field(
         default_factory=list
     )
@@ -90,10 +91,13 @@ def print_usage() -> None:
         "Run mce through a transient systemd user service. "
         "ProtectSystem makes the host filesystem read-only, PrivateTmp "
         "supplies private writable temporary directories, and only mce's "
-        "state directory, the agent backup directories when enabled by the "
-        "selected profile or --agent-backup, and explicitly granted paths "
-        "remain writable.\n\n"
+        "state directory, the working directory (by default), the agent "
+        "backup directories when enabled by the selected profile or "
+        "--agent-backup, and explicitly granted paths remain writable.\n\n"
         "Containment options:\n"
+        "  --contain-write-current [MODE]\n"
+        "      Allow writes to the selected working directory as with -W .; "
+        "MODE is on (default) or off.\n"
         "  --contain-write-path PATH\n"
         "  -W PATH\n"
         "      Allow writes to an existing file or directory. Repeat as "
@@ -304,6 +308,20 @@ def parse_wrapper_arguments(
             continue
 
         matched, value, next_index = _option_value(
+            argument,
+            "--contain-write-current",
+            arguments,
+            index,
+            const="on",
+        )
+        if matched:
+            options.write_current = _on_off(
+                value, "--contain-write-current"
+            )
+            index = next_index
+            continue
+
+        matched, value, next_index = _option_value(
             argument, "--contain-working-directory", arguments, index
         )
         if matched:
@@ -379,6 +397,9 @@ def parse_wrapper_arguments(
             raise ValueError(f"unknown containment option: {argument}")
         mince_arguments.append(argument)
         index += 1
+
+    if options.write_current:
+        options.write_paths.insert(0, ".")
 
     return options, mince_arguments
 

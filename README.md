@@ -474,6 +474,38 @@ mce --base-url http://localhost:11434/v1 \
 - Token estimation is provided by `tiktoken` which will download an encoder on first use
 - `mce` is tested with and assisted by `GPT 6.1 Sol` and locally tested on `Qwen3.5-Ornith15-DSV4Pro-SLERP-9B-GGUF`
 
+
+## Usage Notes
+
+**Adjust agent context expiration depending on context window size**
+
+Adjusting `--agent-context-expires` may be required when using long context windows over many turns.  This setting and its default are still experimental and may change.
+
+**Prevent incorrect cost calculation when specifying --model**
+
+Specifying `--model` without `--token-cost` will disable token cost calculation.  Models will have unique pricing making the configured token pricing incorrect.
+
+**Token estimation influences token limits**
+
+Token estimation and actual input token usage may vary greatly model depending, adjust the token limit with the difference included for ideal results.
+
+## Known Issues and Reporting
+
+**Command line arguments may clash**
+
+Mixing combinations of command line arguments may lead to untested behaviour.
+
+**`mcec` container maps `root` user to `nobody`**
+
+`systemd-run` performs this mapping and requires root access to solve properly.  Alternative containment methods may be added in the future.
+
+**Reporting Issues**
+
+Create an Issue on GitHub or fill out the contact form on https://southlandsys.com or email contact@southlandsys.com (no reply will be given). Include as much detail as possible to ensure the issue is resolved.
+
+Reporting an issue is much appreciated, reporting improves quality for everyone.
+
+
 ## Command line arguments for `mce`
 
 Public arguments implemented by `mce`. Select a stored configuration profile with `-p` or `--profile`; the default is `config`. Most runtime settings fall back to that profile when not overridden on the command line.
@@ -790,37 +822,6 @@ ok 102 - grants requested backup directories and forwards them to nested contain
 ok 103 - grants and executes containment tracing without modifying dry-run destinations
 ok 104 - rejects invalid containment options and paths before execution
 ```
-
-
-## Usage Notes
-
-**Adjust agent context expiration depending on context window size**
-
-Adjusting `--agent-context-expires` may be required when using long context windows over many turns.  This setting and its default are still experimental and may change.
-
-**Prevent incorrect cost calculation when specifying --model**
-
-Specifying `--model` without `--token-cost` will disable token cost calculation.  Models will have unique pricing making the configured token pricing incorrect.
-
-**Token estimation influences token limits**
-
-Token estimation and actual input token usage may vary greatly model depending, adjust the token limit with the difference included for ideal results.
-
-## Known Issues and Reporting
-
-**Command line arguments may clash**
-
-Mixing combinations of command line arguments may lead to untested behaviour.
-
-**`mcec` container maps `root` user to `nobody`**
-
-`systemd-run` performs this mapping and requires root access to solve properly.  Alternative containment methods may be added in the future.
-
-**Reporting Issues**
-
-Create an Issue on GitHub or fill out the contact form on https://southlandsys.com or email contact@southlandsys.com (no reply will be given). Include as much detail as possible to ensure the issue is resolved.
-
-Reporting an issue is much appreciated, reporting improves quality for everyone.
 
 ## Repository Locations
 
