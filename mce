@@ -8,9 +8,7 @@ An assistant for turning local files into useful answers.
 from __future__ import annotations
 
 import argparse
-import base64
 import json
-import mimetypes
 import sys
 import time
 import re
@@ -42,6 +40,7 @@ from mceagent import (
     run_agent_mode,
 )
 from mceagent_spec import (
+    AGENT_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
     AGENT_STATE_TURN_ARTIFACTS,
     DEFAULT_AGENT_CONTEXT_EXPIRES,
     STATE_META_TASK_LIST_ARTIFACT,
@@ -127,6 +126,7 @@ from mcecore import (
     is_integer,
     iter_completed_state_turn_directories as _iter_completed_state_turn_directories,
     last_completed_state_turn as _last_completed_state_turn,
+    load_image_urls,
     load_reused_session_files,
     load_reused_session_task,
     load_state_reasoning_items,
@@ -288,6 +288,7 @@ STATE_TURN_ARTIFACTS = (
     *SHELL_STATE_TURN_ARTIFACTS,
 )
 STATE_INDEXED_TURN_ARTIFACT_PATTERNS: dict[str, str] = {
+    **AGENT_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
     **PATCH_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
     **SHELL_STATE_INDEXED_TURN_ARTIFACT_PATTERNS,
 }
@@ -704,20 +705,6 @@ def emit_stats(
     _emit_stats(statsline, logger, tag, verbose=bool(VERBOSE))
 
 
-def load_image_urls(file_paths: list[Path]) -> tuple[str, ...]:
-    image_urls: list[str] = []
-    for path in file_paths:
-        try:
-            base64_image = base64.b64encode(path.read_bytes()).decode("ascii")
-        except Exception as exc:
-            raise ValueError(f"cannot read image {path} ({exc})") from exc
-        mime_type = mimetypes.guess_type(path.name)[0] or "image/webp"
-        image_urls.append(f"data:{mime_type};base64,{base64_image}")
-    return tuple(image_urls)
-
-
-
-
 def build_context_sections(
     file_paths: list[Path],
     max_file_size_kb: int,
@@ -1132,6 +1119,7 @@ def call_model(
     reasoning_items: tuple[dict[str, Any], ...] | None = None,
     report_errors: bool = True,
     image_urls: tuple[str, ...] = (),
+    image_detail: str = "original",
 ) -> Any:
     kwargs: dict[str, Any] = {
         "model": settings.model,
@@ -1148,7 +1136,7 @@ def call_model(
         if image_urls:
             user_content = [{"type": "input_text", "text": user_prompt}]
             user_content.extend(
-                {"type": "input_image", "detail": "original", "image_url": image_url}
+                {"type": "input_image", "detail": image_detail, "image_url": image_url}
                 for image_url in image_urls
             )
         kwargs["input"] = [
@@ -2141,16 +2129,21 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument(
         '--patch-branch',
+        '--branch',
         nargs='?',
         const=PATCH_BRANCH_DEFAULT_NAME,
         default=None,
         metavar='BOOL|NAME',
-        help='Use a git branch for patch changes (default: mcebranch)',
+        help=(
+            'Use a git branch for patch changes or the entire agent session '
+            '(default: mcebranch)'
+        ),
     )
 
     parser.add_argument(
         '-D',
         '--patch-branch-remove',
+        '--branch-remove',
         nargs='?',
         const=PATCH_BRANCH_DEFAULT_NAME,
         default=None,
@@ -2161,6 +2154,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         '-M',
         '--patch-merge',
+        '--branch-merge',
         nargs='+',
         metavar='TEXT',
         help='Merge an existing patch branch with the supplied commit message',
@@ -2418,7 +2412,6 @@ def disable_patch_shell_conflicting_options(args: argparse.Namespace) -> None:
     disable_shell_options(args)
     disabled_options: dict[str, Any] = {
         "patch": False,
-        "patch_branch": False,
         "patch_branch_remove": None,
         "patch_merge": None,
         "patch_file_apply": None,
@@ -2446,6 +2439,7 @@ def disable_ask_conflicting_options(args: argparse.Namespace) -> None:
         "agent_hook_context": None,
         "agent_profiles": None,
         "agent_profile_default": None,
+        "patch_branch": False,
         "patch_review": False,
         "patch_suffix": None,
         "patch_system_prompt": None,
@@ -3033,8 +3027,8 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
     if patch_mode and "-" in file_names:
         print("ERROR: --patch does not support STDIN in --files", file=sys.stderr)
         return 1
-    if patch_branch_mode and not patch_mode:
-        print('ERROR: --patch-branch requires --patch', file=sys.stderr)
+    if patch_branch_mode and not (patch_mode or agent_mode):
+        print('ERROR: --patch-branch requires --patch or --agent', file=sys.stderr)
         return 1
     if patch_branch_mode:
         try:

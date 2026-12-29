@@ -75,6 +75,7 @@ AGENT_CONTEXT_ASSIST_SYSTEM_PROMPT = (
     "`<file>`, not `tool_call_index`. A turn ID selects all history entries "
     "from that controller turn. Use empty arrays when no removal is warranted. "
     "Turn removal preserves loaded file context; newer turns are retained. "
+    "Removing an image-loading turn also removes its image attachments. "
     "File removal affects context only, never disk. Only files present in the "
     "reviewed context and unchanged since that review are removed; changed "
     "or newly loaded files are retained. Explain requested removals in `summary`. "
@@ -171,6 +172,17 @@ AGENT_LOAD_FILE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT = (
     "`ID` for context assist removal. An optional `relative_path` is relative "
     "to the enclosing `<files>` tag `current_working_directory`."
 )
+AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT = (
+    "Image context:\n"
+    "- Use `load_image_from_storage` with `paths` to attach one or more "
+    "local images to subsequent model requests as `input_image` with "
+    "`detail=high`, without image processing.\n"
+    "- Loaded images are snapshots, not refreshed text file context. "
+    "Load them again only after a relevant change or when needed after expiry.\n"
+    "- Attachments are retained with their loading turn. Use `expires_in_turns` "
+    "and `meta_context_control` with `turn:N` to manage retention. Removing "
+    "or compacting that turn also removes its image attachments."
+)
 AGENT_PATCH_TOOL_CALL_SYSTEM_PROMPT = (
     "File edits:\n"
     "- Use `patch` to edit or create files, never shell commands. Pass the "
@@ -258,6 +270,7 @@ AGENT_TOOL_CALL_SYSTEM_PROMPTS: dict[str, str] = {
     "tool_call_protocol": AGENT_TOOL_CALL_PROTOCOL_SYSTEM_PROMPT,
     "tool_call_progress": AGENT_TOOL_CALL_PROGRESS_SYSTEM_PROMPT,
     "tool_call_load_file_from_storage": AGENT_LOAD_FILE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT,
+    "tool_call_load_image_from_storage": AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_patch": AGENT_PATCH_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_shell": AGENT_SHELL_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_meta_task_list": AGENT_META_TASK_LIST_TOOL_CALL_SYSTEM_PROMPT,
@@ -307,7 +320,11 @@ AGENT_STATE_TURN_ARTIFACTS = (
     "response_agent_tool_output",
     "response_agent_meta_task_list",
     "response_agent_file_contexts",
+    "response_agent_image_urls",
 )
+AGENT_STATE_INDEXED_TURN_ARTIFACT_PATTERNS: dict[str, str] = {
+    "response_agent_image_urls": r"response_agent_image_urls_[0-9]+",
+}
 STATE_RESUMABLE_AGENT_TURN_ARTIFACTS = (
     "response",
     "response_agent_runtime_state",
@@ -757,6 +774,7 @@ AGENT_EXPIRES_IN_TURNS_SCHEMA: dict[str, Any] = agent_expires_in_turns_schema()
 AGENT_PATCH_TOOL = "patch"
 AGENT_SHELL_TOOL = "shell"
 AGENT_LOAD_FILE_FROM_STORAGE_TOOL = "load_file_from_storage"
+AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL = "load_image_from_storage"
 AGENT_META_TASK_LIST_TOOL = "meta_task_list"
 AGENT_AGENT_TOOL = "agent"
 AGENT_SESSION_TOOL = "session"
@@ -826,6 +844,9 @@ AGENT_TOOL_ARGUMENT_SCHEMAS: dict[str, dict[str, Any]] = {
     AGENT_LOAD_FILE_FROM_STORAGE_TOOL: agent_tool_argument_schema(
         AGENT_LOAD_FILE_FROM_STORAGE_CALL_ARGUMENT_SCHEMA
     ),
+    AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL: agent_tool_argument_schema(
+        AGENT_LOAD_FILE_FROM_STORAGE_CALL_ARGUMENT_SCHEMA
+    ),
     AGENT_META_TASK_LIST_TOOL: META_TASK_LIST_SCHEMA["schema"],
     AGENT_AGENT_TOOL: AGENT_AGENT_CALL_ARGUMENT_SCHEMA,
     AGENT_SESSION_TOOL: agent_tool_argument_schema(AGENT_SESSION_CALL_ARGUMENT_SCHEMA),
@@ -837,6 +858,9 @@ AGENT_TOOL_DESCRIPTIONS: dict[str, str] = {
     AGENT_PATCH_TOOL: "File patch application.",
     AGENT_SHELL_TOOL: "Reviewed shell command execution.",
     AGENT_LOAD_FILE_FROM_STORAGE_TOOL: "File context loading into `<files>` tag.",
+    AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL: (
+        "Local image attachment as `input_image` with `detail=high`."
+    ),
     AGENT_META_TASK_LIST_TOOL: "Persistent task list management into `<meta_task_list>` tag.",
     AGENT_AGENT_TOOL: "Agent controller continuation.",
     AGENT_SESSION_TOOL: "Agent session completion.",
@@ -1267,6 +1291,7 @@ class AgentTurn:
     readfile_contexts: tuple[tuple[str, str], ...] | None = None
     state_turn: int | None = None
     tool_call_index: int = 0
+    image_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1304,6 +1329,7 @@ class AgentToolExecution:
     readfile_contexts: tuple[tuple[str, str], ...] | None = None
     meta_task_list: tuple[dict[str, Any], ...] | None = None
     reasoning_items: tuple[dict[str, Any], ...] = ()
+    image_urls: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1755,7 +1781,9 @@ def parse_agent_tool_arguments(
                 tool=tool, expires_in_turns=expires_in_turns,
                 arguments={"commands": value["commands"]},
             )
-        if tool == AGENT_LOAD_FILE_FROM_STORAGE_TOOL:
+        if tool in (
+            AGENT_LOAD_FILE_FROM_STORAGE_TOOL, AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
+        ):
             paths = value["paths"]
             if not isinstance(paths, list) or not paths:
                 raise ValueError(f"agent {tool} arguments require a non-empty paths array")

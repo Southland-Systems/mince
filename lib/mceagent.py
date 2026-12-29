@@ -29,6 +29,7 @@ from mceagent_spec import (
     AGENT_EXPIRES_IN_TURNS_SCHEMA,
     AGENT_FILE_CONTEXT_TOKEN_RESERVE,
     AGENT_LOAD_FILE_FROM_STORAGE_TOOL,
+    AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
     AGENT_META_CONTEXT_CONTROL_TOOL,
     AGENT_META_TASK_LIST_TOOL,
     AGENT_PATCH_TOOL,
@@ -118,6 +119,7 @@ from mcecore import (
     join_prompt_sections,
     last_completed_state_turn,
     limit_shell_output_for_context,
+    load_image_urls,
     load_state_reasoning_items,
     parse_file_contexts,
     parse_json_response,
@@ -553,7 +555,9 @@ def format_agent_tool_call_for_output(
                 f"Tool: {tool_name}\nTask list updates:\n"
                 f"{format_agent_meta_task_operations(operations, meta_task_list)}"
             )
-    if tool_call.tool == AGENT_LOAD_FILE_FROM_STORAGE_TOOL:
+    if tool_call.tool in (
+        AGENT_LOAD_FILE_FROM_STORAGE_TOOL, AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
+    ):
         paths = call["paths"]
         path_text = "\n".join(f"[{index}] {path}" for index, path in enumerate(paths, start=1))
         return f"Tool: {tool_name}\nPaths ({len(paths)}):\n{path_text}"
@@ -683,6 +687,7 @@ def record_agent_tool_history(
     preceding_patch_tool_call: AgentToolCall | None = None,
     state_turn: int | None = None,
     tool_call_index: int = 0,
+    image_urls: tuple[str, ...] = (),
 ) -> None:
     if readfile_contexts is not None:
         remove_agent_history_file_contexts(turns, {path for path, _ in readfile_contexts})
@@ -704,6 +709,7 @@ def record_agent_tool_history(
         turn_unix_time=turn_unix_time, readfile_contexts=readfile_contexts,
         expires_in_turns=tool_call.expires_in_turns,
         state_turn=state_turn, tool_call_index=tool_call_index,
+        image_urls=image_urls,
     ))
 
 
@@ -725,6 +731,15 @@ def agent_history_tool_content(turn: AgentTurn) -> str:
     if turn.tool_call.tool == AGENT_LOAD_FILE_FROM_STORAGE_TOOL and turn.readfile_contexts is not None:
         return agent_readfile_error_output(turn.output, turn.readfile_contexts) or ""
     return turn.output
+
+
+def agent_history_image_urls(turns: list[AgentTurn]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        image_url
+        for turn in turns
+        if turn.purge_in_turns is None
+        for image_url in turn.image_urls
+    ))
 
 
 def agent_file_context_section(
@@ -842,7 +857,8 @@ def remove_agent_history_turn(turns: list[AgentTurn], turn_index: int, reason: s
     turn = turns[turn_index]
     if turn.purge_in_turns is None:
         turns[turn_index] = replace(
-            turn, purge_in_turns=AGENT_HISTORY_PURGE_IN_TURNS, removal_reason=reason
+            turn, purge_in_turns=AGENT_HISTORY_PURGE_IN_TURNS, removal_reason=reason,
+            image_urls=(),
         )
 
 
@@ -1283,6 +1299,38 @@ def load_reused_agent_readfile_contexts(
     return contexts if contexts is not None else load_state_agent_file_contexts(turn_dir)
 
 
+def load_reused_agent_image_urls(
+    turn_dir: Path,
+    tool_call: AgentToolCall,
+    output: str,
+    tool_call_index: int,
+) -> tuple[str, ...]:
+    if (
+        tool_call.tool != AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL
+        or not output or output == AGENT_TOOL_NOT_EXECUTED_OUTPUT
+        or output.startswith("ERROR:")
+    ):
+        return ()
+    artifact_path = turn_dir / f"response_agent_image_urls_{tool_call_index}"
+    artifact = read_first_present_state_json_artifact(
+        (artifact_path,), "agent image URLs must contain JSON"
+    )
+    if artifact is None:
+        raise ValueError(f"saved agent images are missing: {artifact_path}")
+    image_urls = artifact[1]
+    if (
+        not isinstance(image_urls, list) or not image_urls
+        or any(
+            not isinstance(image_url, str)
+            or not image_url.startswith("data:")
+            or ";base64," not in image_url
+            for image_url in image_urls
+        )
+    ):
+        raise ValueError(f"invalid saved agent image URLs: {artifact_path}")
+    return tuple(image_urls)
+
+
 def parse_reused_agent_tool_call_value(
     value: Any,
     expires_schema: dict[str, Any] = AGENT_EXPIRES_IN_TURNS_SCHEMA,
@@ -1394,6 +1442,7 @@ def reused_agent_tool_execution(
     output: str,
     task_list: list[dict[str, Any]],
     meta_task_list_snapshot: tuple[dict[str, Any], ...] | None = None,
+    tool_call_index: int = 0,
 ) -> AgentToolExecution:
     contexts = None
     snapshot = None
@@ -1416,7 +1465,10 @@ def reused_agent_tool_execution(
                     ))
                 except ValueError as exc:
                     raise ValueError(f"invalid saved meta_task_list output: {turn_dir} ({exc})") from exc
-    return AgentToolExecution(output, readfile_contexts=contexts, meta_task_list=snapshot)
+    return AgentToolExecution(
+        output, readfile_contexts=contexts, meta_task_list=snapshot,
+        image_urls=load_reused_agent_image_urls(turn_dir, tool_call, output, tool_call_index),
+    )
 
 
 def apply_agent_tool_result(
@@ -1451,6 +1503,7 @@ def apply_agent_tool_result(
         readfile_contexts=execution.readfile_contexts,
         preceding_patch_tool_call=preceding_patch_tool_call,
         state_turn=state_turn, tool_call_index=tool_call_index,
+        image_urls=execution.image_urls,
     )
     if preceding_patch_tool_call is not None:
         return execution
@@ -1650,6 +1703,10 @@ def load_reused_agent_turn_metadata(
             turn_unix_time=entry["turn_unix_time"], expires_in_turns=entry["expires_in_turns"],
             purge_in_turns=entry["purge_in_turns"], removal_reason=entry["removal_reason"],
             readfile_contexts=readfile_contexts, state_turn=source_turn, tool_call_index=call_index,
+            image_urls=(
+                load_reused_agent_image_urls(source_dir, tool_call, output, call_index)
+                if entry["purge_in_turns"] is None else ()
+            ),
         )
     return reused_agent_runtime_history(
         ReusedAgentHistory(
@@ -1715,7 +1772,9 @@ def resume_reused_agent_turn(
         turn_unix_time = state_artifact_last_modified_time(turn_dir / "response")
         for index in range(processed_count, completed_count):
             tool_call = tool_calls[index]
-            execution = reused_agent_tool_execution(turn_dir, tool_call, completed_outputs[index], state.meta_task_list)
+            execution = reused_agent_tool_execution(
+                turn_dir, tool_call, completed_outputs[index], state.meta_task_list, tool_call_index=index,
+            )
             preceding_patch_tool_call = (
                 tool_calls[index - 1] if index > 0 and is_agent_patch_readfile_companion(tool_calls[index - 1], tool_call)
                 else None
@@ -1828,7 +1887,10 @@ def load_reused_session_agent_history(
         for index, (tool_call, tool_output) in enumerate(zip(tool_calls, tool_outputs)):
             if tool_call is None:
                 continue
-            execution = reused_agent_tool_execution(turn_dir, tool_call, tool_output, state.meta_task_list, snapshot)
+            execution = reused_agent_tool_execution(
+                turn_dir, tool_call, tool_output, state.meta_task_list, snapshot,
+                tool_call_index=index,
+            )
             preceding_patch_tool_call = (
                 tool_calls[index - 1] if index > 0 and is_agent_patch_readfile_companion(tool_calls[index - 1], tool_call)
                 else None
@@ -1920,6 +1982,7 @@ def apply_agent_context_summary(
             raise ValueError(f"summarized agent turn does not exist: turn:{number}")
         turns[number] = replace(
             turns[number], task="", context="", output="", readfile_contexts=(), purge_in_turns=0,
+            image_urls=(),
             removal_reason="This agent turn was removed by context management.",
         )
     pinned_turn_numbers.difference_update(summary.removed_turn_numbers)
@@ -2112,7 +2175,7 @@ def build_agent_request_prompts(
             f"<current_datetime>{current_datetime}</current_datetime>",
             format_context_entry(
                 "network_availability",
-                "Shell networking (--shell-networking): "
+                "Shell networking: "
                 f"{'enabled' if shell_networking else 'disabled'}.\n",
                 include_token_count=False,
             ),
@@ -2453,6 +2516,7 @@ def request_agent_model(
     reasoning_items: tuple[dict[str, Any], ...] = (),
     turn_metadata: dict[str, Any] | None = None,
     assist_type: str = "",
+    image_urls: tuple[str, ...] = (),
 ) -> AgentModelResult:
     response_tool_schema = AGENT_ASSIST_TOOL_SCHEMAS.get(assist_type)
     if assist_type and response_tool_schema is None:
@@ -2492,7 +2556,8 @@ def request_agent_model(
 
     def request_response() -> tuple[Any, str, tuple[AgentToolCall, ...]]:
         response_obj, response = request.call(
-            image_urls=settings.image_urls, response_format="schema" if json_schema is not None else "text",
+            image_urls=tuple(dict.fromkeys((*settings.image_urls, *image_urls))),
+            image_detail="high", response_format="schema" if json_schema is not None else "text",
             json_schema=json_schema, retry=0, report_errors=False,
             parallel_tool_calls=False if response_tool_schema is not None else True if tools else None,
             reasoning_items=reasoning_items,
@@ -2703,6 +2768,9 @@ class AgentAssist:
             self.settings, model_settings=request_profile.model_settings, token_limit=request_profile.token_limit,
             token_cost=request_profile.token_cost, state_session_dir=state_session_dir, state_turn=current_turn,
             file_paths=[], context=reviewed_context,
+            image_urls=self.settings.image_urls + (
+                agent_history_image_urls(context_state.turns) if context_state is not None else ()
+            ),
             log_path=state_session_dir / str(current_turn) / "log" if self.settings.log_enabled else None,
             context_summary=replace(request_summary), file_context_ids=self.settings.file_context_ids.copy(),
             system_prompt_overrides=self.settings.system_prompt_overrides.copy(),
@@ -2822,6 +2890,7 @@ class AgentAssist:
 def run_agent_profile_tool(
     settings: AgentRunSettings, profile_name: str, task: str, context: str,
     reasoning_items: tuple[dict[str, Any], ...] = (),
+    image_urls: tuple[str, ...] = (),
 ) -> AgentToolExecution:
     profiles = settings.agent_profiles
     if settings.agent_profile_default is not None:
@@ -2851,7 +2920,7 @@ def run_agent_profile_tool(
         )
         result = request_agent_model(
             settings, worker_system_prompt, worker_user_prompt, task, json_schema=response_schema,
-            record_state=False, reasoning_items=reasoning_items,
+            record_state=False, reasoning_items=reasoning_items, image_urls=image_urls,
         )
     except Exception as exc:
         return AgentToolExecution(f"ERROR: Agent profile tool failed: {exc}")
@@ -2883,6 +2952,29 @@ def run_agent_load_file_from_storage_tool(
     except Exception as exc:
         return AgentToolExecution(f"ERROR: {AGENT_LOAD_FILE_FROM_STORAGE_TOOL} tool failed: {exc}")
     return AgentToolExecution("\n".join(section for _, section in sections), readfile_contexts=tuple(sections))
+
+
+def run_agent_load_image_from_storage_tool(
+    settings: AgentRunSettings,
+    path_texts: list[str],
+    turn_dir: Path,
+    tool_call_index: int = 0,
+) -> AgentToolExecution:
+    if not isinstance(path_texts, list) or not path_texts or any(not isinstance(path, str) for path in path_texts):
+        return AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool received invalid paths.")
+    try:
+        paths = list(dict.fromkeys(resolve_context_file_paths(path_texts)))
+        image_urls = load_image_urls(paths)
+        write_state_artifact(
+            turn_dir, f"response_agent_image_urls_{tool_call_index}",
+            json.dumps(image_urls, ensure_ascii=False),
+        )
+    except Exception as exc:
+        return AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool failed: {exc}")
+    return AgentToolExecution(
+        "Loaded images for subsequent model requests:\n" + "\n".join(str(path) for path in paths),
+        image_urls=image_urls,
+    )
 
 
 def run_agent_meta_task_list_tool(
@@ -3155,7 +3247,10 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                     context_assist.start_if_due(
                         assist_request.system_prompt, assist_request.user_prompt, assist_request.tools, state.active_task, context_state=state
                     )
-                prompt_assist.start_if_due(assist_request.system_prompt, assist_request.user_prompt, assist_request.tools, state.active_task)
+                prompt_assist.start_if_due(
+                    assist_request.system_prompt, assist_request.user_prompt, assist_request.tools,
+                    state.active_task, context_state=state,
+                )
                 context_assist.collect()
                 prompt_assist.collect()
                 refresh_summary = prepare_agent_context_summary_request(settings)
@@ -3165,6 +3260,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 settings, request.system_prompt, request.user_prompt, state.active_task, tools=request.tools,
                 summary_token_budget=request.summary_token_budget, reasoning_items=reasoning_items,
                 turn_metadata=build_agent_turn_metadata(state),
+                image_urls=agent_history_image_urls(turns),
             )
             reasoning_items = result.reasoning_items
             if result.turn_dir is None:
@@ -3304,6 +3400,15 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                     execution = AgentToolExecution(f"ERROR: {AGENT_LOAD_FILE_FROM_STORAGE_TOOL} tool received no paths.")
                 else:
                     execution = run_agent_load_file_from_storage_tool(settings, arguments.get("paths"), estimate_context_tokens=estimate_loaded_context_tokens)
+            elif tool_call.tool == AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL:
+                arguments = tool_call.arguments
+                if arguments is None:
+                    execution = AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool received no paths.")
+                else:
+                    execution = run_agent_load_image_from_storage_tool(
+                        settings, arguments.get("paths"), model_result.turn_dir,
+                        tool_call_index=tool_call_index,
+                    )
             elif tool_call.tool == AGENT_META_TASK_LIST_TOOL:
                 arguments = tool_call.arguments
                 if not isinstance(arguments, dict):
@@ -3333,7 +3438,10 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                         execution = run_agent_shell_tool(settings, commands, model_result.turn_dir, turn_task, tool_call_index=tool_call_index)
             elif tool_call.tool == AGENT_AGENT_TOOL:
                 if tool_call.profile_name:
-                    execution = run_agent_profile_tool(settings, tool_call.profile_name, tool_call.task, tool_context, reasoning_items=reasoning_items)
+                    execution = run_agent_profile_tool(
+                        settings, tool_call.profile_name, tool_call.task, tool_context,
+                        reasoning_items=reasoning_items, image_urls=agent_history_image_urls(turns),
+                    )
                     reasoning_items = execution.reasoning_items
                 else:
                     execution = AgentToolExecution("Started the requested agent task for the next turn.")

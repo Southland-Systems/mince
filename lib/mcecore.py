@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import re
 import shlex
@@ -75,6 +77,18 @@ def read_file(path: Path, *, raise_errors: bool = False) -> str:
         if raise_errors:
             raise
         return f"ERROR: cannot read file {path} ({exc})"
+
+
+def load_image_urls(file_paths: list[Path]) -> tuple[str, ...]:
+    image_urls: list[str] = []
+    for path in file_paths:
+        try:
+            base64_image = base64.b64encode(path.read_bytes()).decode("ascii")
+        except Exception as exc:
+            raise ValueError(f"cannot read image {path} ({exc})") from exc
+        mime_type = mimetypes.guess_type(path.name)[0] or "image/webp"
+        image_urls.append(f"data:{mime_type};base64,{base64_image}")
+    return tuple(image_urls)
 
 
 def append_suffix_to_path(original_path: Path, suffix: str) -> Path:
