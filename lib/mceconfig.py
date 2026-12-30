@@ -1615,13 +1615,14 @@ PROMPT_LIBRARY_ALIASES: dict[str, str] = {
 }
 
 CONFIG_BOOLEAN_KEYS = (
-    "explicit_prompt_cache", "line_numbers", "prompt_expansion",
+    "background", "explicit_prompt_cache", "line_numbers", "prompt_expansion",
     "plan", "agent", "shell", "shell_trace", "shell_networking",
     "patch", "patch_review", "quiet", "print_reasoning",
     "response_json_repair", "stream", "log", "api_log",
 )
 CONFIG_VALUE_CHOICES: dict[str, tuple[str, ...]] = {
     "service_tier": ("off", "auto", "default", "flex", "scale", "priority"),
+    "background_window": ("soonest", "2h", "8h"),
     "reasoning": (
         "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
     ),
@@ -1694,6 +1695,8 @@ def _initialize_config() -> None:
         "meta_organization": "",
         "meta_project": "",
         "service_tier": "off",
+        "background": "off",
+        "background_window": "soonest",
         "explicit_prompt_cache": "off",
         "safety_identifier": "",
         "system_prompt": "@system",
@@ -1714,7 +1717,7 @@ def _initialize_config() -> None:
         "quiet": "off",
         "temperature": "off",
         "top_p": "off",
-        "reasoning": "medium",
+        "reasoning": "high",
         "reasoning_mode": "standard",
         "print_reasoning": "off",
         "token_limit": 65534,
@@ -2139,7 +2142,18 @@ def init_config_interactive(
             "proxy_server": "HTTP(S) proxy URL, such as http://user:pass@proxy:8080.",
             "meta_organization": "Optional organization name or ID.",
             "meta_project": "Optional project name or ID.",
-            "service_tier": "API service tier; off omits the setting.",
+            "service_tier": (
+                "API service tier; off omits the setting. "
+                "The 2h and 8h background windows use default (Standard)."
+            ),
+            "background": (
+                "Run Responses API requests in the background and wait for completion. "
+                "The API temporarily stores data even when api_log is off."
+            ),
+            "background_window": (
+                "Background completion window: soonest, 2h, or 8h. "
+                "Only soonest supports streaming; 2h and 8h use Standard processing."
+            ),
             "explicit_prompt_cache": "Enable explicit prompt caching.",
             "safety_identifier": "Optional OpenAI moderation safety identifier.",
             "system_prompt": "System prompt text or prompt file/library references.",
@@ -2202,7 +2216,10 @@ def init_config_interactive(
             "retry": "Maximum attempts for transient API failures; 0 or 1 disables retries.",
             "extra_body": "Custom model parameters as key=value pairs or a JSON object.",
             "log": "Log sessions to ~/.local/state/mince/logs.",
-            "api_log": "Store logs within the OpenAI-compatible API.",
+            "api_log": (
+                "Store requests and responses within the API. "
+                "Background requests still use temporary API storage when off."
+            ),
         }
         HELP_LINES = FormScreen.HELP_LINES + (
             "",
@@ -2691,6 +2708,8 @@ def model_settings_from_config(
         top_p=config["top_p"],
         max_output_tokens=config["max_output_tokens"],
         openai_service_tier=config["service_tier"],
+        background=config["background"],
+        background_window=config["background_window"],
         openai_reasoning=config["reasoning"],
         reasoning_mode=config["reasoning_mode"],
         explicit_prompt_cache=config["explicit_prompt_cache"],

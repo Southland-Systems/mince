@@ -394,6 +394,8 @@ class ModelSettings:
     retry: int = DEFAULT_RETRY_COUNT
     explicit_prompt_cache: bool = False
     response_json_repair: bool = False
+    background: bool = False
+    background_window: str = "soonest"
 
 
 @dataclass(frozen=True)
@@ -428,7 +430,11 @@ def model_response_error(error: Any, fallback: str) -> ModelResponseError:
     )
 
 
-def validate_model_response(response_obj: Any) -> None:
+def validate_model_response(
+    response_obj: Any,
+    *,
+    require_completed: bool = False,
+) -> None:
     if response_obj is None:
         raise ModelResponseError("Model returned no response")
     error = response_field(response_obj, "error")
@@ -447,9 +453,10 @@ def validate_model_response(response_obj: Any) -> None:
                 "request a shorter response."
             )
         raise ModelResponseError(message)
-    if status not in (None, "completed"):
+    if status != "completed" and (require_completed or status is not None):
         raise ModelResponseError(
-            f"Model response did not complete (status={status})"
+            f"Model response did not complete (status={status})",
+            retryable=status != "cancelled",
         )
     output_items = response_field(response_obj, "output", [])
     if not isinstance(output_items, (list, tuple)):

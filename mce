@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 
 import pydoc
 
+from httpx import TransportError
 from openai import (
     OpenAI,
     DefaultHttpxClient,
@@ -156,6 +157,7 @@ from mcecore import (
     usage_to_dict,
     validate_model_response,
     validate_session_name,
+    validate_storage_name,
     verify_reused_session_files,
     write_state_artifact,
 )
@@ -280,6 +282,7 @@ STATE_TURN_ARTIFACTS = (
     "request_system_prompt",
     "request_task",
     *AGENT_STATE_TURN_ARTIFACTS,
+    "response_background",
     "response_reasoning",
     "response_reasoning_encrypted_content",
     "response",
@@ -937,6 +940,15 @@ class RecordedModelTurn:
             response_text, reasoning, self.response_tag
         ))
 
+    def log_background_response(self, response: dict[str, Any]) -> None:
+        text = json.dumps(response, indent=2, ensure_ascii=False)
+        if self.turn_dir is not None:
+            write_state_artifact(self.turn_dir, "response_background", text)
+        self.logger(
+            f"<background_response>\n{text}\n</background_response>\n"
+        )
+
+
     def start_state(
         self,
         state_session_dir: Path,
@@ -980,23 +992,33 @@ class RecordedModelTurn:
         **options: Any,
     ) -> tuple[Any, str]:
         options.setdefault("response_logger", self.log_response)
+        options.setdefault(
+            "background_response_logger", self.log_background_response
+        )
+        request_stream = stream and not (
+            self.settings.model_settings.background
+            and self.settings.model_settings.background_window != "soonest"
+        )
         response_obj = call_model(
             self.settings.model_settings,
             self.system_prompt, self.user_prompt,
-            stream=stream,
+            stream=request_stream,
             tools=self.tools,
             request_timer=self.timer,
             **options,
         )
-        if stream:
+        if request_stream:
             response, response_obj = consume_response_stream(
                 response_obj,
                 emit,
                 response_logger=options["response_logger"],
                 request_timer=self.timer,
+                background=self.settings.model_settings.background,
             )
         else:
             response = response_output_text(response_obj)
+            if stream and emit is not None and response:
+                emit(response)
         return response_obj, response
 
     def complete(
@@ -1101,6 +1123,179 @@ def create_openai_client(settings: ModelSettings) -> OpenAI:
         raise
 
 
+def wait_for_background_response(
+    client: OpenAI,
+    response: Any,
+    *,
+    retry: int,
+    include: list[str] | None = None,
+    error_logger: Any = None,
+    response_callback: Callable[[Any, int | None], None] | None = None,
+    report_errors: bool = True,
+) -> Any:
+    response_id = response_field(response, "id")
+    if not isinstance(response_id, str) or not response_id:
+        raise ModelResponseError(
+            "Background response has no response ID", retryable=False
+        )
+    if response_callback is not None:
+        response_callback(response, None)
+    retrieve_options: dict[str, Any] = {}
+    if include is not None:
+        retrieve_options["include"] = include
+    while response_field(response, "status") in ("queued", "in_progress"):
+        time.sleep(2)
+        try:
+            response = execute_openai_request(
+                partial(
+                    client.responses.retrieve,
+                    response_id,
+                    **retrieve_options,
+                ),
+                retry=retry,
+                operation_name=f"Background response {response_id} retrieval",
+                error_logger=error_logger,
+                report_errors=report_errors,
+            )
+        except Exception as exc:
+            raise ModelResponseError(
+                f"Failed to retrieve background response {response_id}: "
+                f"{format_exception_message(exc)}",
+                retryable=False,
+            ) from exc
+        if response_field(response, "id") != response_id:
+            raise ModelResponseError(
+                f"Background response {response_id} retrieval returned "
+                "a different response ID",
+                retryable=False,
+            )
+        if response_callback is not None:
+            response_callback(response, None)
+    return response
+
+
+def stream_background_response(
+    client: OpenAI,
+    stream: Any,
+    *,
+    retry: int,
+    include: list[str] | None = None,
+    error_logger: Any = None,
+    response_callback: Callable[[Any, int | None], None] | None = None,
+    report_errors: bool = True,
+) -> Iterator[Any]:
+    current_stream = stream
+    events: Iterator[Any] | None = None
+    response: Any = None
+    response_id: str | None = None
+    sequence_number: int | None = None
+
+    def close_stream() -> None:
+        nonlocal current_stream, events
+        active_stream = current_stream
+        current_stream = None
+        events = None
+        if active_stream is not None:
+            active_stream.close()
+
+    def next_event() -> Any:
+        nonlocal current_stream, events
+        try:
+            if current_stream is None:
+                if response_id is None or sequence_number is None:
+                    raise ModelResponseError(
+                        "Background response stream has no resumable checkpoint",
+                        retryable=False,
+                    )
+                retrieve_options: dict[str, Any] = {
+                    "stream": True,
+                    "starting_after": sequence_number,
+                }
+                if include is not None:
+                    retrieve_options["include"] = include
+                current_stream = client.responses.retrieve(
+                    response_id, **retrieve_options
+                )
+            if events is None:
+                events = iter(current_stream)
+            return next(events)
+        except StopIteration as exc:
+            close_stream()
+            raise ModelResponseError(
+                "Background response stream ended before completion"
+            ) from exc
+        except Exception:
+            close_stream()
+            raise
+
+    try:
+        while True:
+            try:
+                event = execute_openai_request(
+                    next_event,
+                    retry=retry,
+                    operation_name=(
+                        f"Background response {response_id} stream"
+                        if response_id is not None
+                        else "Background response stream"
+                    ),
+                    error_logger=error_logger,
+                    retry_if=lambda exc: (
+                        response_id is not None
+                        and sequence_number is not None
+                        and _is_openai_temp_error(exc)
+                    ),
+                    report_errors=report_errors,
+                )
+            except Exception as exc:
+                raise ModelResponseError(
+                    f"Background response {response_id or '(ID unavailable)'} "
+                    f"stream failed: {format_exception_message(exc)}",
+                    retryable=False,
+                ) from exc
+            event_type = response_field(event, "type", "")
+            if event_type != "keepalive":
+                event_sequence = response_field(event, "sequence_number")
+                if is_integer(event_sequence):
+                    if (
+                        sequence_number is not None
+                        and event_sequence <= sequence_number
+                    ):
+                        continue
+                    sequence_number = event_sequence
+                else:
+                    sequence_number = None
+            event_response = response_field(event, "response")
+            if event_response is not None:
+                event_response_id = response_field(event_response, "id")
+                if not isinstance(event_response_id, str) or not event_response_id:
+                    raise ModelResponseError(
+                        "Background response stream has no response ID",
+                        retryable=False,
+                    )
+                if response_id is not None and event_response_id != response_id:
+                    raise ModelResponseError(
+                        "Background response ID changed during streaming",
+                        retryable=False,
+                    )
+                response_id = event_response_id
+                response = event_response
+                if response_callback is not None:
+                    response_callback(response, sequence_number)
+            yield event
+            if event_type in (
+                "response.completed", "response.failed", "response.incomplete",
+                "response.cancelled", "error",
+            ):
+                return
+    finally:
+        try:
+            if response is not None and response_callback is not None:
+                response_callback(response, sequence_number)
+        finally:
+            close_stream()
+
+
 def call_model(
     settings: ModelSettings,
     system_prompt: str,
@@ -1115,6 +1310,7 @@ def call_model(
     retry: int | None = None,
     error_logger: Any = None,
     response_logger: Callable[[str, str], None] | None = None,
+    background_response_logger: Callable[[dict[str, Any]], None] | None = None,
     request_timer: ModelRequestTimer | None = None,
     reasoning_items: tuple[dict[str, Any], ...] | None = None,
     report_errors: bool = True,
@@ -1129,8 +1325,45 @@ def call_model(
         "store": settings.api_log,
     }
 
-    if reasoning_items is not None:
-        kwargs["include"] = ["reasoning.encrypted_content"]
+    if settings.background:
+        kwargs["background"] = True
+        background_options = kwargs["extra_body"].get("background_options", {})
+        if not isinstance(background_options, dict):
+            raise ValueError("background_options must be a JSON object")
+        background_options = {
+            **background_options,
+            "completion_window": settings.background_window,
+        }
+        if SESSION_NAME is not None:
+            background_options.setdefault("continuation_id", SESSION_NAME)
+        kwargs["extra_body"]["background_options"] = background_options
+        kwargs["extra_body"].pop("background", None)
+        kwargs["extra_body"].pop("stream", None)
+    elif kwargs["extra_body"].get("background"):
+        raise ValueError("Use --background to enable background responses")
+
+    include = kwargs["extra_body"].pop("include", None)
+    if include is not None and (
+        not isinstance(include, list)
+        or any(not isinstance(item, str) for item in include)
+    ):
+        raise ValueError("include must be an array of strings")
+    if (
+        settings.background
+        or kwargs["extra_body"].get("store", kwargs["store"]) is not False
+    ):
+        if include is not None:
+            include = [
+                item for item in include
+                if item != "reasoning.encrypted_content"
+            ]
+    elif reasoning_items is not None:
+        include = list(include or ())
+        if "reasoning.encrypted_content" not in include:
+            include.append("reasoning.encrypted_content")
+    if include is not None:
+        kwargs["include"] = include
+
     if reasoning_items or image_urls:
         user_content: str | list[dict[str, Any]] = user_prompt
         if image_urls:
@@ -1184,11 +1417,12 @@ def call_model(
         kwargs["reasoning"] = reasoning_payload
     if settings.max_output_tokens is not None:
         kwargs["max_output_tokens"] = settings.max_output_tokens
-    if (
-        settings.openai_service_tier
-        and str(settings.openai_service_tier).lower() != "off"
-    ):
-        kwargs["service_tier"] = settings.openai_service_tier
+    service_tier = settings.openai_service_tier
+    if settings.background and settings.background_window != "soonest":
+        service_tier = "default"
+        kwargs["extra_body"].pop("service_tier", None)
+    if service_tier and str(service_tier).lower() != "off":
+        kwargs["service_tier"] = service_tier
 
     text_payload: dict[str, Any] = {"format": {"type": "text"}}
     if response_format == "json":
@@ -1203,6 +1437,14 @@ def call_model(
 
     if stream and response_format != "text":
         raise ValueError("Streaming is only supported for text responses")
+    if (
+        stream
+        and settings.background
+        and settings.background_window != "soonest"
+    ):
+        raise ValueError(
+            "Background streaming requires the soonest completion window"
+        )
     if stream:
         kwargs["stream"] = True
 
@@ -1211,46 +1453,129 @@ def call_model(
         print(json.dumps(kwargs, indent=2), file=sys.stderr)
         print("</debug_request>", file=sys.stderr)
 
-    @contextmanager
-    def request_response() -> Iterator[Any]:
-        with create_openai_client(settings) as client:
-            def create_response() -> Any:
-                if request_timer is not None:
-                    request_timer.start_attempt()
-                response = client.responses.create(**kwargs)
-                if not stream:
-                    if request_timer is not None:
-                        request_timer.record_response(response)
-                    if response_logger is not None:
-                        response_logger(
-                            response_log_text(response),
-                            response_reasoning_text(response),
-                        )
-                    validate_model_response(response)
-                return response
+    background_record: dict[str, Any] = {}
 
-            response = execute_openai_request(
-                create_response,
-                retry=settings.retry if retry is None else retry,
-                operation_name="API request",
-                error_logger=error_logger,
-                report_errors=report_errors,
+    def record_background_response(
+        response: Any,
+        sequence_number: int | None = None,
+    ) -> None:
+        response_id = response_field(response, "id")
+        if not isinstance(response_id, str) or not response_id:
+            raise ModelResponseError(
+                "Background response has no response ID", retryable=False
             )
-            try:
-                yield response
-            finally:
-                if stream:
-                    response.close()
+        try:
+            if validate_storage_name(response_id, "background response ID") != response_id:
+                raise ValueError("invalid background response ID")
+        except ValueError as exc:
+            raise ModelResponseError(str(exc), retryable=False) from exc
+        if background_record and background_record["id"] != response_id:
+            raise ModelResponseError(
+                "Background response ID changed during retrieval",
+                retryable=False,
+            )
+        background_options = kwargs["extra_body"]["background_options"]
+        metadata = {
+            "id": response_id,
+            "status": response_field(response, "status"),
+            "model": response_field(response, "model") or settings.model,
+            "project": settings.openai_project or None,
+            "completion_window": settings.background_window,
+            "continuation_id": background_options.get("continuation_id"),
+            "service_tier": kwargs["extra_body"].get(
+                "service_tier", kwargs.get("service_tier")
+            ),
+            "stream": stream,
+            "sequence_number": sequence_number,
+        }
+        if metadata == background_record:
+            return
+        first_record = not background_record
+        background_record.update(metadata)
+        try:
+            text = json.dumps(metadata, indent=2, ensure_ascii=False)
+            if SESSION_NAME is not None:
+                background_directory = STATE_DIR / SESSION_NAME / "background"
+                background_directory.mkdir(parents=True, exist_ok=True)
+                write_state_artifact(background_directory, response_id, text)
+            if background_response_logger is not None:
+                background_response_logger(metadata)
+            elif error_logger is not None:
+                error_logger(
+                    f"<background_response>\n{text}\n</background_response>\n"
+                )
+        except Exception as exc:
+            raise ModelResponseError(
+                f"Failed to save background response {response_id}: "
+                f"{format_exception_message(exc)}",
+                retryable=False,
+            ) from exc
+
+    def request_response(client: OpenAI) -> Any:
+        def create_response() -> Any:
+            if request_timer is not None:
+                request_timer.start_attempt()
+            response = client.responses.create(**kwargs)
+            if settings.background and not stream:
+                response = wait_for_background_response(
+                    client, response,
+                    retry=settings.retry,
+                    include=include,
+                    error_logger=error_logger,
+                    response_callback=record_background_response,
+                    report_errors=report_errors,
+                )
+            if not stream:
+                if request_timer is not None:
+                    request_timer.record_response(response)
+                if response_logger is not None:
+                    response_logger(
+                        response_log_text(response),
+                        response_reasoning_text(response),
+                    )
+                try:
+                    validate_model_response(
+                        response, require_completed=settings.background
+                    )
+                except ModelResponseError as exc:
+                    if settings.background:
+                        raise ModelResponseError(
+                            f"Background response {response_field(response, 'id')}: "
+                            f"{format_exception_message(exc)}",
+                            retryable=False,
+                        ) from exc
+                    raise
+            return response
+
+        return execute_openai_request(
+            create_response,
+            retry=settings.retry if retry is None else retry,
+            operation_name="API request",
+            error_logger=error_logger,
+            report_errors=report_errors,
+        )
 
     if stream:
         def response_events() -> Iterator[Any]:
-            with request_response() as response:
-                yield from response
+            with create_openai_client(settings) as client:
+                response = request_response(client)
+                if settings.background:
+                    yield from stream_background_response(
+                        client, response,
+                        retry=settings.retry,
+                        include=include,
+                        error_logger=error_logger,
+                        response_callback=record_background_response,
+                        report_errors=report_errors,
+                    )
+                else:
+                    with closing(response):
+                        yield from response
 
         return response_events()
 
-    with request_response() as response:
-        return response
+    with create_openai_client(settings) as client:
+        return request_response(client)
 
 
 def consume_response_stream(
@@ -1258,6 +1583,8 @@ def consume_response_stream(
     emit: Any = None,
     response_logger: Callable[[str, str], None] | None = None,
     request_timer: ModelRequestTimer | None = None,
+    *,
+    background: bool = False,
 ) -> tuple[str, Any]:
     chunks: list[str] = []
     completed_response: dict[str, Any] | None = None
@@ -1281,6 +1608,7 @@ def consume_response_stream(
                     completed_items[output_index] = item
                 elif event_type in (
                     "response.completed", "response.failed", "response.incomplete",
+                    "response.cancelled",
                 ):
                     completed_response = usage_to_dict(
                         response_field(event, "response")
@@ -1292,7 +1620,9 @@ def consume_response_stream(
                     if response_field(completed_response, "status") is None:
                         completed_response["status"] = event_type.removeprefix("response.")
                     if event_type != "response.completed":
-                        validate_model_response(completed_response)
+                        validate_model_response(
+                            completed_response, require_completed=background
+                        )
                         raise ModelResponseError(
                             f"Response stream ended with {event_type}"
                         )
@@ -1314,7 +1644,9 @@ def consume_response_stream(
             else:
                 output_items[output_index] = item
         completed_response["output"] = output_items
-        validate_model_response(completed_response)
+        validate_model_response(
+            completed_response, require_completed=background
+        )
         streamed_text = "".join(chunks)
         response_text = response_output_text(completed_response)
         if response_text:
@@ -1326,6 +1658,10 @@ def consume_response_stream(
                 emit(response_text[len(streamed_text):])
             streamed_text = response_text
         return streamed_text, completed_response
+    except ModelResponseError as exc:
+        if background:
+            exc.retryable = False
+        raise
     finally:
         if (response_logger is not None or request_timer is not None) and (
             completed_response is not None or completed_items or chunks
@@ -1391,7 +1727,7 @@ def response_reasoning_text(response_obj: Any) -> str:
 def _is_openai_temp_error(exc: BaseException) -> bool:
     if isinstance(exc, ModelResponseError):
         return exc.retryable
-    return isinstance(exc, APIError) and not isinstance(exc, (
+    return isinstance(exc, (APIError, TransportError)) and not isinstance(exc, (
         AuthenticationError,
         BadRequestError,
         PermissionDeniedError,
@@ -1568,9 +1904,28 @@ def parse_args() -> argparse.Namespace:
         "--service-tier",
         dest="service_tier",
         choices=CONFIG_VALUE_CHOICES["service_tier"],
-        help="Service tier",
+        help=(
+            "Service tier (2h and 8h background windows use default/Standard)"
+        ),
     )
     add_legacy_argument(parser, "--openai-service-tier")
+    register_argument(
+        parser,
+        "--background",
+        boolean=True,
+        help=(
+            "Use Responses API background mode and wait for completion "
+            "(default: off)"
+        ),
+    )
+    parser.add_argument(
+        "--background-window",
+        choices=CONFIG_VALUE_CHOICES["background_window"],
+        help=(
+            "Background completion window (default: soonest; "
+            "2h and 8h disable streaming and use Standard processing)"
+        ),
+    )
     parser.add_argument(
         "--response-format",
         choices=CONFIG_VALUE_CHOICES["response_format"],
@@ -1749,7 +2104,10 @@ def parse_args() -> argparse.Namespace:
         parser,
         "--api-log",
         boolean=True,
-        help="Store requests and responses in the OpenAI API (default: on)",
+        help=(
+            "Store requests and responses in the API (default: on); "
+            "background mode still uses temporary API storage when off"
+        ),
     )
     register_argument(
         parser,

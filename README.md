@@ -5,13 +5,14 @@
 mce is a command-line assistant for engineering workflows that use local files as model context. It connects to OpenAI-compatible Responses API endpoints and supports focused analysis, precise edits, and reviewable automation.
 
 - **Targeted file changes:** proposes edits to existing or new text files, shows unified diffs, and supports review and iterative revisions.
-- **Flexible patch workflows:** standalone patch mode writes suffixed copies by default, supports approved in-place changes, and can commit changes on dedicated Git branches.
-- **Multi-turn agents:** uses native function calls for file reads, patches, shell commands, worker delegation, and task tracking. Tools execute automatically by default; use `--agent-review` for confirmation.
-- **Long-running workflow support:** automatic context summaries plus optional directory backups, independent context reviews, and in-memory prompt adjustments.
+- **Flexible patch workflows:** standalone patch mode writes suffixed copies by default, supports approved in-place changes, and can commit changes on dedicated Git branches. Agents can run an entire session on a patch branch.
+- **Multi-turn agents:** uses native function calls for file and image loading, patches, shell commands, worker delegation, and task tracking. Tools execute automatically by default; use `--agent-review` for confirmation.
+- **Long-running workflow support:** automatic context summaries and compaction, plus optional directory backups, independent context reviews, and in-memory prompt adjustments.
 - **Reviewed shell execution:** explains each proposed command and supports revisions, follow-up turns, and per-command timeouts. Network socket creation is restricted unless explicitly enabled.
 - **Filesystem containment with `mcec`:** limits filesystem writes on Linux. Private temporary directories, assistant state, and explicitly granted paths remain writable by default; containment does not hide all host files or credentials.
 - **Cost controls:** provides input-token limits, usage and cost estimates, service-tier selection, configurable retries, and optional explicit prompt caching.
 - **Provider customization:** supports OpenAI-compatible endpoints, credentials, proxies, organization and project settings, sampling, and reasoning options.
+- **Background responses:** waits for background jobs on supported Responses API endpoints and records their response IDs and status locally.
 - **Flexible output:** returns text, streamed text, JSON, or schema-constrained responses, with optional JSON repair and output files.
 - **Reusable prompts and profiles:** reads prompts and context from files, file lists, standard input, or `$EDITOR`, and supports prompt-library entries and inherited configuration profiles.
 - **Planning before execution:** prepares a next-step prompt for review or editing before the main request.
@@ -27,7 +28,7 @@ mce is a command-line assistant for engineering workflows that use local files a
 - An OpenAI-compatible API endpoint
 - Optional: `strace` for system call logging
 
-Agent mode requires native function-call support from the endpoint and model. Patch, shell, and custom-schema workflows require compatible structured-output support.
+Agent mode requires native function-call support from the endpoint and model. Patch, shell, and custom-schema workflows require compatible structured-output support. Image attachments and background responses also require support from the selected endpoint and model.
 
 ## Install and Update
 
@@ -110,7 +111,7 @@ mce --edit-profile openai
 The default backup directory is outside the workspace, so create it and grant it write access separately:
 
 ```bash
-mkdir -p workspace
+mkdir -p workspace .mce-agent-backup
 mcec -W workspace -p agent --chdir workspace \
   --agent-backup --agent-backup-interval 10 \
   --agent-context-assist 8 openai max gpt-6-luna \
@@ -143,7 +144,7 @@ Draft deployment files in a contained, writable workspace reading the API key at
 ```bash
 mkdir -p ~/workspace
 cd ~/workspace
-mcec -W . -p agent --apikey --reasoning max --response-verbosity high \
+mcec -p agent --apikey --reasoning max --response-verbosity high \
   --task 'Draft an Apache HTTPD deployment and hardening script to be run as root, ' \
   'plus a short README. Write files only in this workspace; the system is read-only, ' \
   'do not install services or change system configuration.'
@@ -160,6 +161,8 @@ Read the task and context-file paths from files:
 ```bash
 mce --task-file review-task.txt --files-list review-files.txt
 ```
+
+`--task-file` can be repeated. Its files are combined in order after any `--task` text. If omitted, mce uses the profile's `task_files` setting. Agent controller and shell requests reread these files between turns.
 
 Run tree mode over files and directories:
 
@@ -212,8 +215,8 @@ and create a new file called 'passwd-new' with those lines."
 Manage patch changes using a Git branch named `mcebranch`:
 
 ```bash
-mce --patch --patch-review --patch-branch -f mince README.md \
-  -t 'Update README.md to match the command-line options in mince. Leave mince unchanged.'
+mce --patch --patch-review --patch-branch -f mce README.md \
+  -t 'Update README.md to match the command-line options in mce. Leave mce unchanged.'
 
 mce --patch --patch-review --patch-branch -f README.md \
   -t 'Make the usage examples concise and consistent.'
@@ -221,7 +224,11 @@ mce --patch --patch-review --patch-branch -f README.md \
 mce -M "Refresh README usage documentation"
 ```
 
-Accepted changes are committed on the patch branch. `-M` squash-merges that branch and deletes it after a successful commit.
+Accepted standalone patches are committed on the patch branch, which stays checked out after the write. `-M` squash-merges the selected patch branch and deletes it after a successful commit. If the patch branch is still checked out, the merge command switches to the previously checked-out branch first.
+
+With `--agent`, `--patch-branch` (alias `--branch`) checks out the patch branch for the whole session and leaves it checked out. Agent tool changes are not automatically committed as tools run or at session end. Review and commit the intended changes, including new files, before merging.
+
+Switching from another branch requires a clean tracked worktree and index. If you start on the patch branch, mce can commit existing tracked or staged changes before proceeding. Branch mode overrides patch suffixes; it does not provide filesystem containment.
 
 Apply a suffixed copy of a saved patch after declining review (turn `1` is the second saved turn):
 
@@ -249,18 +256,18 @@ Add `--shell-trace` to retain traces of executed commands in session state. Trac
 Run a task in automatic agent mode with `mcec`:
 
 ```bash
-mcec --contain-write-path . -p task --agent \
+mcec  -p task --agent \
   --task 'Determine the globally installed software development tools and write using "patch" as Markdown format to filename `sdk.md`.'
 ```
 
 Create or extend a text-based chess game:
 
 ```bash
-mcec --contain-write-path . -p ollama --agent --shell-networking \
+mcec -p ollama --agent --shell-networking \
   --task 'Create or continue a text-based chess game using the python.chess module in .venv. Create or update support scripts as needed.'
 ```
 
-Agent tool calls execute without confirmation by default. Add `--agent-review` to review calls and changes. Automatic agent patches overwrite source paths unless `--patch-suffix` is explicitly supplied; a configured suffix alone is ignored. Reviewed agent patches follow the usual `--patch-review` and suffix settings.
+Agent tool calls execute without confirmation by default. Add `--agent-review` to review calls and changes. Outside branch mode, automatic agent patches overwrite source paths unless `--patch-suffix` is explicitly supplied; a configured suffix alone is ignored. Reviewed agent patches follow the usual `--patch-review` and suffix settings.
 
 Create a custom profile that inherits the `task` preset:
 
@@ -314,13 +321,13 @@ mce --ask e
 Estimate input tokens without making an API request:
 
 ```bash
-mce --estimate-only --task "Summarize the project" --files README.md mince
+mce --estimate-only --task "Summarize the project" --files README.md mce
 ```
 
 Stream a text response directly to the terminal:
 
 ```bash
-mce --stream --task "Explain the project structure" --files README.md mince
+mce --stream --task "Explain the project structure" --files README.md mce
 ```
 
 Review saved logs and tree reports, or regenerate a saved patch's diff against current files:
@@ -396,21 +403,58 @@ mce --get-config-detail agent_system_prompt
 mce --prompt-reset-default agent
 ```
 
+### Image attachments
+
+A task can use local images with or without text-file context:
+
+```bash
+mce --task 'Summarize this diagram' --images diagram.png
+```
+
+Repeat `--images` to add paths, or set `images` in the active configuration profile. The same attachments accompany each per-file request in tree mode. mce sends the original file bytes as base64 `input_image` data without resizing or format conversion. Agent model requests use `detail=high`; other requests use `detail=original`. Local token estimates and the estimated input limit do not count image tokens.
+
+In agent mode, `load_image_from_storage` attaches one or more local `paths` to later requests, including those sent to workers and independent reviewers. These are saved snapshots rather than live file context. Use `meta_context_control` with `turn:N` to pin the loading turn or change its expiry. Expiry or removal of that turn, including through compaction, drops the images from future requests.
+
+Agent resumption restores retained tool-loaded snapshots. To reuse command-line attachments on resume, supply `--images` again or use the active profile's `images` setting.
+
+### Background responses
+
+Use background processing on an endpoint that supports it:
+
+```bash
+mce --background --background-window 2h \
+  --task 'Summarize this project' --files README.md
+```
+
+`--background` is off by default. It submits a background job to the Responses API, but mce stays running and waits for the result. Without streaming, it polls while the job is `queued` or `in_progress`. `--llm-timeout` applies to individual API operations, not the total wait. Profiles can set `background` and `background_window`.
+
+- `soonest` is the default window. It keeps the normal service-tier setting and permits streaming for text workflows that support it.
+- `2h` and `8h` disable live streaming and force `service_tier=default` (Standard), overriding the selected tier.
+
+mce sends the selected window as `background_options.completion_window`. It uses the local session name for `background_options.continuation_id` unless you supply one there through `--extra-body`. After a transient stream interruption, mce can reconnect using the response ID and `starting_after` the last received event sequence number. This happens within the running invocation; `--resume-session` does not reconnect to a previously submitted API job.
+
+Background requests still use temporary API storage with `--api-log off`. mce does not request `reasoning.encrypted_content` for background responses.
+
 ### Backups and independent agent reviews
 
-Backups are off by default. Bare `--agent-backup` snapshots the working directory to `../.mce-agent-backup/DIRECTORY-TIMESTAMP`. It runs once at startup, then checks whether another snapshot is due before subsequent request turns. The default interval is `12` real-time minutes; `--agent-backup-interval 0` snapshots before every turn in addition to startup. This is not a background timer.
+Backups are off by default. Bare `--agent-backup` snapshots the working directory to `../.mce-agent-backup/DIRECTORY-SESSION_NAME-TIMESTAMP`, using the backup's Unix timestamp in seconds. If that name already exists, mce adds a numeric suffix. It takes a snapshot at startup, then checks before subsequent request turns. The default interval is `12` real-time minutes; `--agent-backup-interval 0` snapshots before every turn in addition to startup. This is not a background timer.
 
-Use `--agent-backup on SRC...` or `--agent-backup '' SRC...` to select the default sibling backup directories for explicit sources. With `--agent-backup DEST [SRC...]`, each source's absolute parent hierarchy is mirrored beneath `DEST`, followed by `DIRECTORY-TIMESTAMP`. Copies use `cp -a --reflink=auto`, preserving attributes and using reflinks when available, otherwise copying the data.
+Use `--agent-backup on SRC...` or `--agent-backup '' SRC...` to select the default sibling backup directories for explicit sources. With `--agent-backup DEST [SRC...]`, each source's absolute parent hierarchy is mirrored beneath `DEST`, with the same snapshot naming scheme. Copies use `cp -a --reflink=auto`, preserving attributes and using reflinks when available, otherwise copying the data.
 
 Backup directories must be outside all source directories. Under `mcec`, create and grant the backup destinations write access before starting the assistant. Snapshots include hidden files and are not pruned by `--remove-expired-data`. These options also apply outside agent mode; even `--estimate-only` can take the startup snapshot when backups are enabled. Use `--agent-backup off` to override an enabled setting.
 
 `--agent-context-assist` and `--agent-prompt-assist` both accept `INTERVAL [PROFILE] [REASONING] [MODEL]` and default to disabled (`0` or `off`). Without a profile, they reuse the active request settings. A named configuration profile supplies its own API settings, including endpoint, credentials, token limits, pricing, and `api_log`; main command-line API/model overrides are not carried into it. The optional reasoning and model values override that reviewer profile, and an explicit reviewer model disables its configured cost estimates.
 
-Reviews make additional API requests alongside controller requests, with results collected before a later turn. The serialized controller request may be truncated to fit the reviewer's token limit.
+Reviews make additional API requests. When both are due, they can run in parallel with each other; mce collects their results before sending the scheduled controller request. The serialized controller request may be truncated to fit the reviewer's token limit.
 
-- **Context assist** returns advisory progress and context guidance. It can request a summary refresh, clear an obsolete summary, skip its next scheduled review, or request compaction as a last resort.
-- **Prompt assist** adjusts named in-memory controller, worker, tool-call, and selected worker-profile instructions. It does not rewrite stored configuration, prompt-library files, or worker profiles, and these adjustments are not automatically restored on resumption.
+- **Context assist** provides progress guidance and can remove reviewed history turns or unchanged file context without deleting anything on disk. Removing a turn keeps its loaded text files unless they are separately removed, but drops its image attachments. The review can also clear an obsolete summary, skip the next scheduled review, or request compaction as a last resort. Context reviews can be skipped when compaction is due or recent.
+- **Prompt assist** adjusts named in-memory controller, worker, tool-call, and selected worker-profile instructions. Saved agent checkpoints preserve the current, previous, and original prompt versions for resumption. Prompt assist does not rewrite stored configuration, prompt-library files, or worker profiles.
 
+### Agent context retention and compaction
+
+Successfully loaded text paths supplied with `--files` start pinned. Other context follows its expiry in controller turns. Use `--agent-context-expires DEFAULT [MIN] [MAX]` to set the default and bounds, or the `meta_context_control` tool to pin an available file or turn or change its expiry. Pins prevent ordinary expiry, not compaction or removal by context assist.
+
+`--agent-compact-turns [MIN] [MAX]` accepts non-negative turn counts separated by spaces or a colon and defaults to `5 0`. `MIN` is the minimum gap after a compaction. A nonzero `MAX` makes compaction due after that many turns when there is context to compact, and must be at least `MIN`. `MAX=0` disables only scheduled compaction; token pressure or context assist can still trigger it. An expired summary can be refreshed without compacting live context.
 
 ### Saved state and resumption
 
@@ -434,6 +478,10 @@ mce --state-print-json SESSION 0 response_shell_output response_shell_trace
 
 Replace `0` with the saved turn you want to inspect. You can also request an exact indexed filename.
 
+Background response metadata is saved under `~/.local/state/mince/state/SESSION/background/RESPONSE_ID`, independently of local logging. It includes the last observed status, completion window, continuation ID, requested tier, and stream sequence number when available. Requests that open a saved turn before submission also write a `response_background` artifact there. Inspect it with `mce --state-print-json SESSION TURN response_background`. With verbose output, mce also prints `background_response_id` on stderr.
+
+Agent image loads save base64 snapshots as `response_agent_image_urls_N`, where `N` is the tool-call index. Use `response_agent_image_urls` with `--state-print-json` to export all such snapshots for a turn.
+
 Resume a saved task or agent session in a new session:
 
 ```bash
@@ -443,7 +491,11 @@ mce --patch --resume-session SESSION 1 \
   --task "Revise the previous patch without changing the public API"
 ```
 
-Resumption creates a new session linked to the selected completed turn (latest by default), follows earlier resume links, and continues inherited turn numbering. Context paths and SHA-256 checksums come from saved state; verification is enabled unless `--resume-session-skip-verify` is supplied. Use that override only when file changes are intentional. Patch resumption requires a new `--task`; agent resumption restores saved history, tasks, summaries, and retention metadata. Keep referenced source sessions when cleaning up state.
+Resumption creates a new session linked to saved history. Ordinary task, shell, and patch workflows use the latest completed turn by default; agent mode can also resume a request checkpoint without a completed response. An explicit `TURN` becomes the new session's starting turn, and later numbered turns from the source session are not inherited. In agent mode, this restarts the selected turn from its request checkpoint rather than reusing its results. It does not undo any changes already made on disk.
+
+Agent resumption restores saved history, tasks, summaries, retention metadata, and in-memory prompt versions when available. When resuming the latest agent state without a new task or plan, mce can continue the remaining calls in a saved batch without repeating calls whose results were recorded. Calls interrupted before their results were saved can run again. Saved hook scripts are restored unless you supply a new `--agent-hook-context` list; resume only trusted agent sessions.
+
+Context paths and SHA-256 checksums come from saved state. Verification is on unless you pass `--resume-session-skip-verify`; use that override only when changes are intentional. Patch resumption requires a new `--task`. To continue a tree run, supply the tree inputs and task options again so mce can reuse matching per-file results. Keep referenced source sessions when cleaning up state.
 
 With `--shell --resume-session SESSION --noninteractive`, saved command turns can execute automatically. Previously recorded shell output is reused instead of rerunning those commands, and a saved `session_end` response exits without execution. Supply a new `--task` to request a revision of the latest reusable command turn within the selected history.
 
@@ -469,7 +521,7 @@ mce --base-url http://localhost:11434/v1 \
 ## Notes
 
 - Large files are skipped automatically
-- Binary files are not supported
+- Binary files are not supported as text context; use `--images` for image attachments.
 - JSON Schema mode is best when you need machine‑readable output
 - Token estimation is provided by `tiktoken` which will download an encoder on first use
 - `mce` is tested with and assisted by `GPT 6.1 Sol` and locally tested on `Qwen3.5-Ornith15-DSV4Pro-SLERP-9B-GGUF`
@@ -518,44 +570,46 @@ Options shown with `[BOOL]` accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1
 | `--chdir PATH` | Change directory before task/context loading, backups, and execution; overrides the profile's `chdir`. Relative input and output paths use this directory. |
 | `-a TEXT...`, `--ask TEXT...` | Prompt without file context; may be repeated. Use `-` for standard input or `e` to edit with `$EDITOR`. |
 | `--ask-file FILE...` | Read and combine ask prompts from one or more files; may be repeated. |
-| `-t TEXT...`, `--task TEXT...` | Supply a task using one or more text arguments; may be repeated. Use `-` for standard input or `e` to edit. Patch, shell, and agent tasks may omit file context. |
-| `-T FILE...`, `--task-file FILE...` | Read and combine task prompts from one or more files, after any `--task` text; may be repeated. |
+| `-t TEXT...`, `--task TEXT...` | Supply a task using one or more text arguments; may be repeated. Use `-` for standard input or `e` to edit. Patch, shell, and agent tasks, and tasks using `--images`, may omit text-file context. |
+| `-T FILE...`, `--task-file FILE...`, `--task-files FILE...` | Read and combine task prompts from one or more files, after any `--task` text; may be repeated. Overrides the profile's `task_files`. Agent controller and shell workflows reread the task files between request turns. |
 | `--plan [BOOL]` | Generate a next-step prompt from the task and context for review or editing before using it as the task. With `--noninteractive`, save the plan and stop. |
-| `--agent [BOOL]` | Run a multi-turn agent session. Calls execute automatically by default; patches overwrite source paths unless `--patch-suffix` is explicitly supplied. Conflicting standalone patch and shell options are ignored. |
+| `--agent [BOOL]` | Run a multi-turn agent session. Calls execute automatically by default. Outside branch mode, automatic patches overwrite source paths unless `--patch-suffix` is explicitly supplied. Standalone `--patch` and `--shell` modes are disabled, but their tool settings can still apply. |
 | `--agent-backup [DEST [SRC...]]` | Enable startup and periodic directory snapshots using `cp -a --reflink=auto`. Defaults to the working directory and sibling `.mce-agent-backup` destination; use `on` or an empty destination with explicit sources, or `off` to disable. Custom destinations mirror absolute source-parent paths. |
 | `--agent-backup-interval MINUTES` | Set finite, non-negative real-time minutes between backups, checked before turns. Defaults to `12`; `0` snapshots before every turn. Used only when backups are enabled. |
-| `--agent-review` | Review agent tool calls and changes before execution. Requires agent mode; accepted patches follow the usual patch-review and suffix settings. |
-| `--agent-context-expires DEFAULT [MIN] [MAX]` | Set agent context expiry in controller turns; built-in defaults are `24 12 48`. Omitted bounds retain their built-in values. Values must satisfy `MIN <= DEFAULT <= MAX`. Requires agent mode. |
+| `--agent-review` | Review agent tool calls and changes before execution. Requires agent mode; accepted patches follow the usual patch-review and suffix settings unless branch mode is active. |
+| `--agent-compact-turns [MIN] [MAX]` | Set minimum and mandatory turns between agent context compactions, separated by spaces or a colon. Defaults to `5 0`; `MAX` must be `0` to disable mandatory compaction or at least `MIN`. Requires agent mode. |
+| `--agent-context-expires DEFAULT [MIN] [MAX]` | Set agent context expiry in controller turns, separated by spaces or a colon. Built-in defaults are `24 12 48`; omitted bounds retain their built-in values. Values must satisfy `MIN <= DEFAULT <= MAX`. Requires agent mode. |
 | `--agent-context-assist INTERVAL [PROFILE] [REASONING] [MODEL]` | Schedule independent progress/context reviews every `INTERVAL` agent turns. Optionally select a configuration profile and override its reasoning and model. Defaults to `0` or `off` (disabled); requires agent mode. |
 | `--agent-prompt-assist INTERVAL [PROFILE] [REASONING] [MODEL]` | Review and adjust named in-memory agent prompts every `INTERVAL` turns without rewriting stored prompts. Optional configuration profile, reasoning, and model settings are independent of the controller. Defaults to `0` or `off`; requires agent mode. |
 | `--agent-hook-context SCRIPT...` | Execute trusted scripts before each controller request and include successful stdout in `<hook_script_output>` blocks. Scripts run directly without tool-call review. Requires agent mode. |
 | `--agent-profile NAME[,NAME...]` | Load stored profiles as `agent_NAME` controller tools; accepts comma-separated names and may be repeated. Use with `--agent` or `--agent-tool-list`. |
 | `--agent-profile-default NAME` | Replace the generic `agent` continuation tool with the selected schema-constrained worker profile. Use with `--agent` or `--agent-tool-list`. |
 | `--agent-tool-list` | List built-in and selected profile tool names and descriptions, including any `--agent-profile-default` replacement, without running a session. |
-| `-f FILE...`, `--files FILE...` | Include files as context; use `-` for standard input. In agent mode, context supplied here is pinned. |
+| `-f FILE...`, `--files FILE...` | Include text files as context; use `-` for standard input. In agent mode, successfully loaded context supplied here is initially pinned. |
 | `--files-list FILE...` | Read context paths from one or more list files; blank lines and lines beginning with `#` are ignored. May be repeated. |
+| `--images PATH...` | Attach local images as base64 `input_image` data without image processing. May be repeated. Uses the profile's `images` setting if omitted. |
 | `-p NAME`, `--profile NAME` | Select an existing configuration profile. |
 | `-o FILE`, `--output-file FILE` | Write response output to the given file, overwriting it if it exists. |
 | `--shell [BOOL]` | Generate, review, and execute shell-command manifests for the task, with follow-up turns as needed. |
 | `--shell-trace [BOOL]` | Trace executed shell commands with `strace` and save traces in session state. Defaults to `off`; requires Linux, `strace`, and shell or agent mode. |
 | `--shell-timeout SECONDS` | Set the per-command timeout for standalone and agent shell execution. The base default is `0` (disabled); the `shell` and `agent` presets use `300`. Must be non-negative and is independent of `--llm-timeout`. |
 | `--shell-networking [BOOL]` | Permit non-`AF_UNIX` socket creation for shell commands, including agent shell tools. Defaults to `off`; requires shell or agent mode. Does not control API requests or hook scripts. |
-| `--patch [BOOL]` | Generate a line-based, multi-file patch for existing or new files, with optional context. Include existing files to edit as context; standard input is not supported. Changed files use suffixed output unless review or branch settings select in-place writes. |
-| `--patch-branch [BOOL\|NAME]` | Use an `mce`-prefixed Git branch and commit patch changes; defaults to `mcebranch` and overrides suffix settings. Also selects the branch for `--patch-merge` or `--patch-file-apply`. |
-| `-D [NAME]`, `--patch-branch-remove [NAME]` | Delete a patch branch, including unmerged commits; defaults to `mcebranch`. |
-| `-M TEXT...`, `--patch-merge TEXT...` | Squash-merge the selected patch branch, commit with the supplied message, and delete the branch after success. Select a custom branch with `--patch-branch`. |
+| `--patch [BOOL]` | Generate a line-based, multi-file patch for existing or new files, with optional context. Include existing targets as context so the model sees their current lines; this is required in branch mode. Standard input is not supported. Changed files use suffixed output unless review or branch settings select in-place writes. |
+| `--patch-branch [BOOL\|NAME]`, `--branch [BOOL\|NAME]` | Use an `mce`-prefixed Git branch for standalone patch commits or for the entire agent session. Uses `mcebranch` when enabled without a name and overrides suffix settings. Also selects the branch for `--patch-merge` or `--patch-file-apply`. |
+| `-D [NAME]`, `--patch-branch-remove [NAME]`, `--branch-remove [NAME]` | Delete a patch branch, including unmerged commits; defaults to `mcebranch`. |
+| `-M TEXT...`, `--patch-merge TEXT...`, `--branch-merge TEXT...` | Squash-merge the selected patch branch, commit with the supplied message, and delete the branch after success. Select a custom branch with `--patch-branch` or `--branch`. |
 | `--patch-review [BOOL]` | Review diffs before writing. Approved changes use original paths unless a suffix override is active; patch generation supports revisions and navigation between patch turns. |
 | `-S SUFFIX`, `--patch-suffix SUFFIX` | Override the suffix for patched files; the built-in default is `.mcepatched`. |
 | `--patch-file-apply SESSION_OR_PATH [TURN]` | Apply a saved session patch, optionally from a specific turn, or a JSON patch manifest file. Honors review, suffix, and branch settings; makes no API request. `TURN` requires a session name. |
 | `--patch-file-print SESSION_OR_PATH [TURN]` | Print a unified diff against current files from a saved session patch or JSON manifest, without an API request. `TURN` requires a session name. |
 | `--noninteractive` | Disable prompts, force quiet mode and local logging, and print the session name. Task/plan output, generated patches, and fresh shell proposals are saved. `--agent` still executes tools unless `--agent-review` is set; resumed shell sessions and `--patch-file-apply` can also execute commands or write files. |
-| `--resume-session SESSION_NAME [TURN]` | Start a new, linked session from a completed turn, latest by default; restore context paths and task state, following earlier resume links. Supports shell, patch, agent, and tree workflows. Patch revision requires `--task`; agents restore saved history, task lists, and context metadata. |
+| `-R SESSION_NAME [TURN]`, `--resume-session SESSION_NAME [TURN]` | Start a new linked task, shell, patch, agent, or tree session. An explicit `TURN` is the new starting turn; agent mode restarts it from its request checkpoint. Without `TURN`, use the latest saved progress. Patch revision requires `--task`. |
 | `--resume-session-skip-verify` | Skip SHA-256 verification of resumed context files; use when file changes are intentional. |
 | `--tree-files PATH...` | Recursively process the specified files or directories in tree mode. |
 | `--tree-files-list FILE...` | Read tree-mode file or directory roots from one or more list files; may be repeated. |
 | `--tree-task TEXT...` | Set the tree-mode task directly; use `-` for standard input or `e` to edit. |
 | `--tree-task-file FILE...` | Combine extension-specific, wildcard, and overall tasks from files. Lines use `.ext:task`, `*:task`, or an unprefixed overall task; may be repeated. |
-| `--tree-system-prompt-file FILE` | Read extension-specific, wildcard, and overall system prompts using the same line format as `--tree-task-file`. |
+| `--tree-system-prompt-file FILE...` | Read and combine extension-specific, wildcard, and overall system prompts from one or more files, using the same line format as `--tree-task-file`. May be repeated. |
 | `--tree-exclude PATTERN...` | Exclude tree files matching any supplied pattern. |
 | `--tree-exclude-git [BOOL]` | Exclude `.git` directories from tree search; defaults to `on`. |
 | `--tree-include PATTERN...` | Include only tree files matching at least one supplied pattern. |
@@ -577,10 +631,12 @@ Options shown with `[BOOL]` accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1
 | `--proxy-server URL` | Set an HTTP(S) proxy URL. |
 | `--meta-organization TEXT` | Set an optional organization ID. |
 | `--meta-project TEXT` | Set an optional project name or ID. |
-| `--service-tier {off,auto,default,flex,scale,priority}` | Select a provider service tier; `off` omits the request parameter. |
+| `--service-tier {off,auto,default,flex,scale,priority}` | Select a provider service tier; `off` omits the request parameter. The `2h` and `8h` background windows override this selection with `default` (Standard). |
+| `--background [BOOL]` | Run a supported Responses API request in background mode and wait for the result. Defaults to `off`. |
+| `--background-window {soonest,2h,8h}` | Set the completion window for background requests. Defaults to `soonest`, the only window that supports streaming. The `2h` and `8h` windows use Standard processing. |
 | `--response-format {text,json,schema}` | Select text, JSON objects, or a JSON Schema response contract. Custom schema output requires `--schema-file`; patch and shell modes supply built-in schemas. |
 | `--response-json-repair [BOOL]` | Attempt to repair malformed JSON before parsing responses or tool arguments; defaults to `off`. |
-| `--stream [BOOL]` | Stream text responses. Streaming is disabled for JSON/schema and noninteractive task output; tree and agent modes do not stream. |
+| `--stream [BOOL]` | Stream eligible text responses. JSON/schema responses, noninteractive task output, and tree and agent modes do not stream. In background mode only `soonest` supports live streaming. Displayed reasoning is buffered with the response. |
 | `--explicit-prompt-cache [BOOL]` | Request explicit prompt caching when supported by the endpoint. Off in the base configuration; enabled by the built-in presets. |
 | `--schema-file FILE` | Load a JSON Schema response-format document for `--response-format schema`. |
 | `--response-verbosity {low,medium,high,off}` | Set verbosity for text responses; defaults to `off`, which omits the setting. |
@@ -590,10 +646,10 @@ Options shown with `[BOOL]` accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1
 | `--reasoning-mode {standard,pro}` | Select the reasoning mode; the built-in default is `standard`. |
 | `--extra-body PARAMETERS` | Add provider-specific parameters as a JSON object or comma-separated `key=value` pairs; boolean and numeric pair values are converted to their corresponding types. |
 | `--token-limit LIMIT` | Set a positive maximum estimated input-token count; the built-in default is `65534`. |
-| `--token-cost INPUT OUTPUT` | Supply two separate non-negative costs per million tokens, or use `--token-cost off` to disable estimates. Configured `token_cost` strings may use spaces or a colon. A model override disables configured costs unless this option is also supplied. |
+| `--token-cost INPUT OUTPUT` | Supply two non-negative costs per million tokens as separate values or as `INPUT:OUTPUT`. Use `--token-cost off` to disable estimates. A model override disables configured costs unless this option is also supplied. |
 | `--estimate-only` | Print estimated input tokens without an API request or API key. Supports regular requests, plans, tree mode (the sum of per-file estimates), and the next agent request. With `--plan`, estimates only the plan. Cannot be combined with `--list-models`. |
 | `--max-output-tokens LIMIT` | Set a positive maximum output-token count; the built-in default is `65534`. |
-| `--llm-timeout SECONDS` | Set a positive API request timeout; the built-in default is `300`. Shell command timeouts are configured separately with `--shell-timeout`. |
+| `--llm-timeout SECONDS` | Set a positive timeout for individual API operations, not the total background wait. The base default is `300`; the `patch`, `planpatch`, and `agent` presets use `1800`. Shell command timeouts are configured separately with `--shell-timeout`. |
 | `--retry COUNT` | Set the maximum number of attempts for transient API failures and invalid agent responses, not additional retries. Defaults to `3`; `0` or `1` means one attempt. Tree mode applies the limit per file. |
 | `--no-line-numbers [BOOL]` | Omit line-number prefixes when enabled. Patch and agent modes always number file context. |
 | `--print-reasoning [BOOL]` | Include available reasoning output in `<think>` tags. |
@@ -604,7 +660,7 @@ Options shown with `[BOOL]` accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1
 | `--get-config [NAME]` | Print one effective configuration value, or all values when omitted. `^` marks inherited values; API keys are masked. |
 | `--get-config-detail [NAME]` | Print effective settings with resolved system prompts in square brackets, or one setting when named. Includes prompt-file resolution and enabled library expansion; `^` marks inherited values. |
 | `--log [BOOL]` | Control local logging under `~/.local/state/mince/logs`; defaults to `on`. `--noninteractive` forces logging. Disabling logs does not disable saved session state. |
-| `--api-log [BOOL]` | Control API-side request/response storage; defaults to `on`. Use `--api-log off` to send `store=false`, independently of local logging and saved state. |
+| `--api-log [BOOL]` | Control API-side request/response storage; defaults to `on`. `--api-log off` sends `store=false`, independently of local logging and saved state. Background requests still use temporary API storage. |
 | `--quiet [BOOL]` | Suppress extra output such as statistics and informational messages. |
 | `--debug` | Print request and response objects inside debug tags. |
 | `--init` | Open the full-screen terminal editor for the selected configuration profile, `config` by default. Requires Python `curses` support and interactive terminal input/output; unavailable with `--noninteractive`. |
@@ -635,7 +691,7 @@ Options shown with `[BOOL]` accept `on`/`off`, `true`/`false`, `yes`/`no`, or `1
 | `--agent-profile-list` | List stored agent profile names and descriptions. |
 | `--log-view SESSION` | Display a saved local log session. |
 | `--tree-view SESSION` | Display a saved combined Markdown tree report. |
-| `--state-print-json [SESSION [TURN] [TYPE...]]` | Print selected saved artifacts as JSON. With no arguments, list artifact types; with a session, default to its latest completed turn. Shell output, trace, and patch artifact types select all matching indexed files; exact indexed filenames are also accepted. |
+| `--state-print-json [SESSION [TURN] [TYPE...]]` | Print selected saved artifacts as JSON. With no arguments, list artifact types. With a session, turn artifacts default to its latest completed turn; specify `TURN` to inspect another saved turn or checkpoint. Shell output, trace, patch, and agent image artifact types select all matching indexed files; exact indexed filenames are also accepted. |
 | `--shell-session-print-json SESSION [TURN]` | Print a saved shell-session response as JSON, optionally for a specific turn. |
 | `--remove-expired-data [KEEP_DAYS]` | Delete logs, patches, tree output, and state data older than `KEEP_DAYS`; defaults to `60`. |
 
