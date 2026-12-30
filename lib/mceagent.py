@@ -21,6 +21,7 @@ from mceagent_spec import (
     AGENT_BASE_SYSTEM_PROMPT_NAMES,
     AGENT_CONTEXT_ASSIST_MAX_TOKENS,
     AGENT_CONTEXT_COMPACTION_TOKEN_FRACTION,
+    AGENT_CONTEXT_REMOVAL_TOOLS,
     AGENT_CONTEXT_SUMMARY_MAX_TOKENS,
     AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE,
     AGENT_CONTEXT_SUMMARY_TOOL_SCHEMA,
@@ -34,6 +35,8 @@ from mceagent_spec import (
     AGENT_META_TASK_LIST_TOOL,
     AGENT_PATCH_TOOL,
     AGENT_PRIOR_TOKEN_ESTIMATES_MAX_TURNS,
+    AGENT_REMOVE_FILE_FROM_CONTEXT_TOOL,
+    AGENT_REMOVE_TURN_FROM_CONTEXT_TOOL,
     AGENT_SESSION_TOOL,
     AGENT_SHELL_TOOL,
     AGENT_SUMMARY_INSTRUCTIONS,
@@ -75,6 +78,7 @@ from mceagent_spec import (
     format_agent_system_prompt_inventory,
     normalize_agent_assist as normalize_agent_assist,
     normalize_agent_context_assist_ids,
+    normalize_agent_context_ids,
     normalize_agent_context_expires as normalize_agent_context_expires,
     normalize_agent_context_summary,
     normalize_agent_json_response,
@@ -561,6 +565,13 @@ def format_agent_tool_call_for_output(
         paths = call["paths"]
         path_text = "\n".join(f"[{index}] {path}" for index, path in enumerate(paths, start=1))
         return f"Tool: {tool_name}\nPaths ({len(paths)}):\n{path_text}"
+    if tool_call.tool in AGENT_CONTEXT_REMOVAL_TOOLS:
+        identifiers = call["ids"]
+        kind = "Turn" if tool_call.tool == AGENT_REMOVE_TURN_FROM_CONTEXT_TOOL else "File"
+        return (
+            f"Tool: {tool_name}\n{kind} IDs ({len(identifiers)}): "
+            + ", ".join(str(identifier) for identifier in identifiers)
+        )
     if tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL:
         action = "Pin" if call["action"] == "pin" else "Set expiry"
         sections = [f"Tool: {tool_name}", f"Action: {action}", f"Context: {call['context_id']}"]
@@ -983,16 +994,37 @@ def agent_file_context_expirations(
     }
 
 
+def active_agent_file_contexts(
+    file_contexts: list[tuple[str, str]],
+    turns: list[AgentTurn],
+) -> dict[str, str]:
+    contexts = dict(file_contexts)
+    for turn in turns:
+        if turn.purge_in_turns is None:
+            contexts.update(turn.readfile_contexts or ())
+    return contexts
+
+
+def agent_pinned_file_paths(
+    turns: list[AgentTurn],
+    pinned_paths: set[str],
+    pinned_turn_numbers: set[int],
+) -> set[str]:
+    return pinned_paths.union(
+        path
+        for index, turn in enumerate(turns)
+        if turn.purge_in_turns is None and index in pinned_turn_numbers
+        for path, _ in turn.readfile_contexts or ()
+    )
+
+
 def refresh_agent_file_contexts(
     settings: AgentRunSettings,
     file_contexts: list[tuple[str, str]],
     turns: list[AgentTurn],
     file_expires_in_turns: dict[str, int],
 ) -> None:
-    contexts = dict(file_contexts)
-    for turn in turns:
-        if turn.purge_in_turns is None:
-            contexts.update(turn.readfile_contexts or ())
+    contexts = active_agent_file_contexts(file_contexts, turns)
     refreshed_sections = dict(settings.services.build_context_sections(
         file_paths=[
             Path(path) for path, section in contexts.items()
@@ -1141,6 +1173,66 @@ def apply_agent_context_control(
     elif tool_call.action == "set_expires_in_turns":
         for index in target_turn_indexes:
             turns[index] = replace(turns[index], expires_in_turns=tool_call.expires_in_turns)
+
+
+def apply_agent_context_removal(
+    tool_call: AgentToolCall,
+    state: AgentResultState,
+    file_context_ids: dict[str, int] | None = None,
+) -> str:
+    identifiers = normalize_agent_context_ids(
+        (tool_call.arguments or {}).get("ids"), f"agent {tool_call.tool} ids"
+    )
+    if not identifiers:
+        raise ValueError(f"agent {tool_call.tool} ids must be a non-empty array")
+    file_contexts = state.file_contexts
+    if file_contexts is None:
+        raise ValueError("file context state is unavailable")
+    paths_by_id: dict[int, str] = {}
+    if tool_call.tool == AGENT_REMOVE_TURN_FROM_CONTEXT_TOOL:
+        kind = "turn"
+        available_ids = {
+            agent_controller_turn_number(state.turns[index], index)
+            for index in agent_history_turn_numbers(state.turns)
+        }
+    elif tool_call.tool == AGENT_REMOVE_FILE_FROM_CONTEXT_TOOL:
+        kind = "file"
+        for path, section in active_agent_file_contexts(file_contexts, state.turns).items():
+            identifier = (file_context_ids or {}).get(path)
+            if identifier is None:
+                identifier_text = (file_context_attributes(section) or {}).get("ID", "")
+                if not identifier_text.isascii() or not identifier_text.isdigit():
+                    continue
+                identifier = int(identifier_text)
+            paths_by_id[identifier] = path
+        available_ids = set(paths_by_id)
+    else:
+        raise ValueError("unknown context removal tool")
+    missing_ids = sorted(set(identifiers) - available_ids)
+    if missing_ids:
+        raise ValueError(
+            f"unavailable {kind} IDs: "
+            + ", ".join(str(identifier) for identifier in missing_ids)
+        )
+    if tool_call.tool == AGENT_REMOVE_TURN_FROM_CONTEXT_TOOL:
+        removed_ids = remove_agent_context_turns(
+            identifiers, file_contexts=file_contexts, turns=state.turns,
+            file_expires_in_turns=state.file_expires_in_turns,
+            pinned_paths=state.pinned_paths, pinned_turn_numbers=state.pinned_turn_numbers,
+            reason="This agent turn was removed by a context removal tool.",
+        )
+    else:
+        paths = {paths_by_id[identifier] for identifier in identifiers}
+        remove_agent_initial_file_contexts(
+            file_contexts, state.file_expires_in_turns, state.pinned_paths, paths
+        )
+        remove_agent_history_file_contexts(state.turns, paths)
+        removed_ids = identifiers
+    return (
+        f"Removed {kind} IDs from context: "
+        + ", ".join(str(identifier) for identifier in removed_ids)
+        + "."
+    )
 
 
 def reused_agent_runtime_history(
@@ -1480,6 +1572,7 @@ def apply_agent_tool_result(
     tool_call_index: int,
     turn_unix_time: int | None = None,
     preceding_patch_tool_call: AgentToolCall | None = None,
+    file_context_ids: dict[str, int] | None = None,
 ) -> AgentToolExecution:
     successful = execution.output != AGENT_TOOL_NOT_EXECUTED_OUTPUT and not execution.output.startswith("ERROR:")
     if successful and tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL and state.file_contexts is not None:
@@ -1491,16 +1584,40 @@ def apply_agent_tool_result(
         except ValueError as exc:
             execution = replace(execution, output=f"ERROR: Failed to pin context: {exc}")
             successful = False
-    if execution.readfile_contexts is not None and state.file_contexts is not None:
+    if successful and tool_call.tool in AGENT_CONTEXT_REMOVAL_TOOLS and state.file_contexts is not None:
+        try:
+            execution = replace(
+                execution, output=apply_agent_context_removal(tool_call, state, file_context_ids)
+            )
+        except ValueError as exc:
+            execution = replace(execution, output=f"ERROR: Failed to remove context: {exc}")
+            successful = False
+    readfile_contexts = execution.readfile_contexts
+    if readfile_contexts is not None and state.file_contexts is not None:
+        paths = {path for path, _ in readfile_contexts}
+        pinned_refreshed_paths = agent_pinned_file_paths(
+            state.turns, state.pinned_paths, state.pinned_turn_numbers
+        ).intersection(paths)
+        pinned_contexts = [
+            context for context in readfile_contexts if context[0] in pinned_refreshed_paths
+        ]
         remove_agent_initial_file_contexts(
-            state.file_contexts, state.file_expires_in_turns, state.pinned_paths,
-            {path for path, _ in execution.readfile_contexts},
+            state.file_contexts, state.file_expires_in_turns, state.pinned_paths, paths
+        )
+        state.file_contexts.extend(pinned_contexts)
+        state.file_expires_in_turns.update(
+            agent_file_context_expirations(pinned_contexts, tool_call.expires_in_turns)
+        )
+        state.pinned_paths.update(pinned_refreshed_paths)
+        remove_agent_history_file_contexts(state.turns, pinned_refreshed_paths)
+        readfile_contexts = tuple(
+            context for context in readfile_contexts if context[0] not in pinned_refreshed_paths
         )
     record_agent_tool_history(
         state.turns, state.active_task,
         "\n\n".join(value for value in (state.active_context, tool_call.context) if value),
         tool_call, execution.output, turn_unix_time=turn_unix_time,
-        readfile_contexts=execution.readfile_contexts,
+        readfile_contexts=readfile_contexts,
         preceding_patch_tool_call=preceding_patch_tool_call,
         state_turn=state_turn, tool_call_index=tool_call_index,
         image_urls=execution.image_urls,
@@ -1764,7 +1881,10 @@ def resume_reused_agent_turn(
         state = AgentResultState(
             turns=list(history.turns), active_task=history.active_task, active_context=history.active_context,
             meta_task_list=list(history.meta_task_list), context_summary=history.context_summary,
-            file_contexts=list(normalize_state_agent_file_contexts(saved_contexts) if saved_contexts is not None else ()),
+            file_contexts=(
+                list(normalize_state_agent_file_contexts(saved_contexts))
+                if saved_contexts is not None else None
+            ),
             file_expires_in_turns=metadata.get("file_expires_in_turns", {}).copy(),
             pinned_paths=set(metadata.get("pinned_file_paths", ())),
             pinned_turn_numbers=set(metadata.get("pinned_turn_numbers", ())),
@@ -1782,11 +1902,18 @@ def resume_reused_agent_turn(
             apply_agent_tool_result(
                 state, tool_call, execution, state_turn=selected_turn, tool_call_index=index,
                 turn_unix_time=turn_unix_time, preceding_patch_tool_call=preceding_patch_tool_call,
+                file_context_ids=(
+                    history.runtime_state["file_context_ids"]
+                    if history.runtime_state is not None else None
+                ),
             )
         history = replace(
             history, turns=tuple(state.turns), active_task=state.active_task, active_context=state.active_context,
             meta_task_list=tuple(state.meta_task_list),
-            turn_metadata=build_agent_turn_metadata(state, include_file_contexts=saved_contexts is not None),
+            turn_metadata=(
+                build_agent_turn_metadata(state, include_file_contexts=saved_contexts is not None)
+                if history.turn_metadata is not None else None
+            ),
         )
     pending_result = None
     if completed_count < len(tool_calls):
@@ -1926,6 +2053,7 @@ def reused_agent_context_pins(
     file_expires_in_turns: dict[str, int] | None = None,
     initial_pinned_paths: set[str] | None = None,
     turn_number_base: int = 0,
+    file_context_ids: dict[str, int] | None = None,
 ) -> tuple[set[str], set[int]]:
     if file_expires_in_turns is None:
         file_expires_in_turns = agent_file_context_expirations(file_contexts)
@@ -1937,16 +2065,24 @@ def reused_agent_context_pins(
         if turn.state_turn is None or turn.state_turn != previous_state_turn:
             advance_agent_history_purges(replayed_turns, pinned_turn_numbers)
             advance_agent_file_context_expirations(file_contexts, file_expires_in_turns, pinned_paths)
-        if (
-            turn.tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL
-            and turn.output != AGENT_TOOL_NOT_EXECUTED_OUTPUT and not turn.output.startswith("ERROR:")
-        ):
+        if turn.output != AGENT_TOOL_NOT_EXECUTED_OUTPUT and not turn.output.startswith("ERROR:"):
             try:
-                apply_agent_context_control(
-                    turn.tool_call, file_contexts, replayed_turns, file_expires_in_turns,
-                    pinned_paths, pinned_turn_numbers, turn_number_base=turn_number_base,
-                    turn_numbers=list(range(len(replayed_turns))) if turn_number_base else None,
-                )
+                if turn.tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL:
+                    apply_agent_context_control(
+                        turn.tool_call, file_contexts, replayed_turns, file_expires_in_turns,
+                        pinned_paths, pinned_turn_numbers, turn_number_base=turn_number_base,
+                        turn_numbers=list(range(len(replayed_turns))) if turn_number_base else None,
+                    )
+                elif turn.tool_call.tool in AGENT_CONTEXT_REMOVAL_TOOLS:
+                    apply_agent_context_removal(
+                        turn.tool_call,
+                        AgentResultState(
+                            turns=replayed_turns, active_task="", active_context="", meta_task_list=[],
+                            file_contexts=file_contexts, file_expires_in_turns=file_expires_in_turns,
+                            pinned_paths=pinned_paths, pinned_turn_numbers=pinned_turn_numbers,
+                        ),
+                        file_context_ids,
+                    )
             except ValueError:
                 pass
         replayed_turns.append(turn)
@@ -2004,6 +2140,43 @@ def agent_context_assist_reviewed_turn_ids(
     return tuple(identifier for identifier, visible in reviewed_turns.items() if visible)
 
 
+def remove_agent_context_turns(
+    identifiers: list[int],
+    *,
+    file_contexts: list[tuple[str, str]],
+    turns: list[AgentTurn],
+    file_expires_in_turns: dict[str, int],
+    pinned_paths: set[str],
+    pinned_turn_numbers: set[int],
+    reason: str,
+) -> list[int]:
+    available_turn_indexes = agent_history_turn_numbers(turns)
+    retained_files = dict(file_contexts)
+    removed_ids: list[int] = []
+    for identifier in dict.fromkeys(identifiers):
+        indexes = [
+            index for index in available_turn_indexes
+            if agent_controller_turn_number(turns[index], index) == identifier
+        ]
+        if not indexes:
+            continue
+        for index in indexes:
+            turn = turns[index]
+            contexts = list(turn.readfile_contexts or ())
+            expirations = agent_file_context_expirations(contexts, turn.expires_in_turns)
+            for path, section in contexts:
+                retained_files[path] = section
+                file_expires_in_turns[path] = expirations[path]
+                if index in pinned_turn_numbers:
+                    pinned_paths.add(path)
+            remove_agent_history_turn(turns, index, reason)
+            turns[index] = replace(turns[index], readfile_contexts=())
+            pinned_turn_numbers.discard(index)
+        removed_ids.append(identifier)
+    file_contexts[:] = list(retained_files.items())
+    return removed_ids
+
+
 def apply_agent_context_assist_removals(
     remove_turn_ids: list[int],
     remove_file_ids: list[int],
@@ -2057,29 +2230,15 @@ def apply_agent_context_assist_removals(
     if removed_paths:
         remove_agent_initial_file_contexts(file_contexts, file_expires_in_turns, pinned_paths, removed_paths)
         remove_agent_history_file_contexts(turns, removed_paths)
-    available_turn_indexes = agent_history_turn_numbers(turns)
-    retained_files = dict(file_contexts)
-    removed_turn_ids: list[int] = []
-    for identifier in dict.fromkeys(remove_turn_ids):
-        if identifier >= reviewed_turn or identifier not in reviewed_turn_ids:
-            continue
-        indexes = [index for index in available_turn_indexes if agent_controller_turn_number(turns[index], index) == identifier]
-        if not indexes:
-            continue
-        for index in indexes:
-            turn = turns[index]
-            contexts = list(turn.readfile_contexts or ())
-            expirations = agent_file_context_expirations(contexts, turn.expires_in_turns)
-            for path, section in contexts:
-                retained_files[path] = section
-                file_expires_in_turns[path] = expirations[path]
-                if index in pinned_turn_numbers:
-                    pinned_paths.add(path)
-            remove_agent_history_turn(turns, index, "This agent turn was removed by context assist.")
-            turns[index] = replace(turns[index], readfile_contexts=())
-            pinned_turn_numbers.discard(index)
-        removed_turn_ids.append(identifier)
-    file_contexts[:] = list(retained_files.items())
+    removed_turn_ids = remove_agent_context_turns(
+        [
+            identifier for identifier in remove_turn_ids
+            if identifier < reviewed_turn and identifier in reviewed_turn_ids
+        ],
+        file_contexts=file_contexts, turns=turns, file_expires_in_turns=file_expires_in_turns,
+        pinned_paths=pinned_paths, pinned_turn_numbers=pinned_turn_numbers,
+        reason="This agent turn was removed by context assist.",
+    )
     return removed_turn_ids, removed_file_ids
 
 
@@ -2161,12 +2320,24 @@ def build_agent_request_prompts(
     instruction_suffix: str = "",
     context_prefix: str = "",
     shell_networking: bool = False,
+    pinned_file_paths: set[str] | None = None,
 ) -> tuple[str, str]:
     if current_unix_time is None:
         current_unix_time = int(time.time())
     current_datetime = time.strftime(
         "%Y-%m-%dT%H:%M:%S%z", time.localtime(current_unix_time)
     )
+    loaded_content_files = format_loaded_content_files(context) if context is not None else ""
+    pinned_context = ""
+    if context is not None and pinned_file_paths:
+        contexts = parse_file_contexts(context)
+        if contexts is not None:
+            pinned_context = "\n".join(
+                section for path, section in contexts if path in pinned_file_paths
+            )
+            context = "\n".join(
+                section for path, section in contexts if path not in pinned_file_paths
+            )
     instruction_text, data_prompt = build_request_prompts(
         system_prompt="", task="", context=context, response_format=response_format,
         json_schema=json_schema, additional_prompt=additional_prompt,
@@ -2179,7 +2350,15 @@ def build_agent_request_prompts(
                 f"{'enabled' if shell_networking else 'disabled'}.\n",
                 include_token_count=False,
             ),
-            context_prefix, format_loaded_content_files(context) if context is not None else ""
+            context_prefix, loaded_content_files,
+            (
+                format_context_entry(
+                    "pinned_files", f"{pinned_context}\n",
+                    attributes=f" current_working_directory={quote_tag_attribute(os.getcwd())}",
+                    include_token_count=False,
+                )
+                if pinned_context else ""
+            ),
         ),
     )
     return join_prompt_sections(
@@ -2254,6 +2433,7 @@ def build_agent_context_window_prompts(
             system_prompt=system_prompt, task=task, context=visible_context, turns=context_turns,
             turn_numbers=turn_numbers, visible_turn_numbers=visible_turn_numbers,
             pinned_turn_numbers=pinned_turn_numbers, active_context=visible_active_context,
+            pinned_file_paths=agent_pinned_file_paths(context_turns, pinned_paths, pinned_turn_numbers),
             context_summary=visible_summary, context_assist_summary=context_assist_summary,
             revision_instruction=revision_instruction, hook_contents=hook_contents, meta_task_list=meta_task_list,
             current_token_estimate=current_token_estimate, token_limit=token_limit,
@@ -2440,6 +2620,7 @@ def build_agent_followup_prompts(
     task_priority_system_prompt: str = AGENT_TASK_PRIORITY_SYSTEM_PROMPT,
     summary_system_prompt: str = AGENT_SUMMARY_INSTRUCTIONS,
     shell_networking: bool = False,
+    pinned_file_paths: set[str] | None = None,
 ) -> tuple[str, str]:
     instruction_parts = [
         tool_call_instructions,
@@ -2477,6 +2658,7 @@ def build_agent_followup_prompts(
         additional_prompt=join_prompt_sections(*additional_parts),
         additional_instructions="" if summary_request else join_prompt_sections(*instruction_parts),
         current_unix_time=current_unix_time, shell_networking=shell_networking,
+        pinned_file_paths=pinned_file_paths,
         instruction_prefix="" if summary_request else assist_context,
         instruction_suffix="" if summary_request else task_list_context, context_prefix=summary_context,
     )
@@ -2891,6 +3073,7 @@ def run_agent_profile_tool(
     settings: AgentRunSettings, profile_name: str, task: str, context: str,
     reasoning_items: tuple[dict[str, Any], ...] = (),
     image_urls: tuple[str, ...] = (),
+    pinned_file_paths: set[str] | None = None,
 ) -> AgentToolExecution:
     profiles = settings.agent_profiles
     if settings.agent_profile_default is not None:
@@ -2917,6 +3100,9 @@ def run_agent_profile_tool(
             additional_instructions=join_prompt_sections(prompts[f"agent_profile_{profile.name}"].strip(), *schema_instructions),
             context_prefix=format_agent_context_summary(settings.context_summary, model=settings.model_settings.model),
             shell_networking=settings.shell_networking,
+            pinned_file_paths=(
+                set(settings.pinned_file_paths) if pinned_file_paths is None else pinned_file_paths
+            ),
         )
         result = request_agent_model(
             settings, worker_system_prompt, worker_user_prompt, task, json_schema=response_schema,
@@ -3043,11 +3229,14 @@ def load_agent_created_file_contexts(
 def prepare_agent_context(settings: AgentRunSettings) -> AgentResultState:
     turns = list(settings.initial_turns)
     file_contexts = list(agent_context_file_sections(settings))
+    pinned_file_contexts = [
+        context for context in file_contexts if context[0] in settings.pinned_file_paths
+    ]
     file_expires_in_turns = agent_file_context_expirations(file_contexts, settings.agent_context_expires[0])
     if settings.initial_turn_metadata is None:
         pinned_paths, pinned_turn_numbers = reused_agent_context_pins(
             file_contexts, turns, file_expires_in_turns, initial_pinned_paths=set(settings.pinned_file_paths),
-            turn_number_base=settings.initial_turn_number_base,
+            turn_number_base=settings.initial_turn_number_base, file_context_ids=settings.file_context_ids,
         )
     else:
         metadata = settings.initial_turn_metadata
@@ -3063,6 +3252,19 @@ def prepare_agent_context(settings: AgentRunSettings) -> AgentResultState:
     summary = replace(settings.context_summary) if settings.context_summary is not None else AgentContextSummary(expires_in_turns=settings.agent_context_expires[0])
     settings.context_summary = summary
     apply_agent_context_summary(summary, file_contexts, turns, file_expires_in_turns, pinned_paths, pinned_turn_numbers)
+    if pinned_file_contexts:
+        paths = {path for path, _ in pinned_file_contexts}
+        contexts = dict(file_contexts)
+        contexts.update(pinned_file_contexts)
+        file_contexts[:] = list(contexts.items())
+        file_expires_in_turns.update(
+            agent_file_context_expirations(pinned_file_contexts, settings.agent_context_expires[0])
+        )
+        pinned_paths.update(paths)
+        remove_agent_history_file_contexts(turns, paths)
+        summary.removed_file_paths = tuple(
+            path for path in summary.removed_file_paths if path not in paths
+        )
     return AgentResultState(
         turns=turns, active_task=settings.task, active_context=settings.initial_active_context,
         meta_task_list=limit_agent_meta_task_list(normalize_agent_meta_task_list(list(settings.initial_meta_task_list))),
@@ -3384,6 +3586,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 apply_agent_tool_result(
                     context_state, tool_call, AgentToolExecution(output, readfile_contexts=contexts),
                     state_turn=int(model_result.turn_dir.name), tool_call_index=tool_call_index, turn_unix_time=model_result.turn_unix_time,
+                    file_context_ids=settings.file_context_ids,
                 )
                 context_state.turns = [limit_agent_shell_turn_for_context(turn, settings.model_settings.model, settings.token_limit) for turn in context_state.turns]
                 return build_agent_controller_request(
@@ -3392,7 +3595,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
 
             if tool_call.tool == AGENT_SESSION_TOOL:
                 execution = AgentToolExecution("Agent session ended.")
-            elif tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL:
+            elif tool_call.tool == AGENT_META_CONTEXT_CONTROL_TOOL or tool_call.tool in AGENT_CONTEXT_REMOVAL_TOOLS:
                 execution = AgentToolExecution("")
             elif tool_call.tool == AGENT_LOAD_FILE_FROM_STORAGE_TOOL:
                 arguments = tool_call.arguments
@@ -3441,6 +3644,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                     execution = run_agent_profile_tool(
                         settings, tool_call.profile_name, tool_call.task, tool_context,
                         reasoning_items=reasoning_items, image_urls=agent_history_image_urls(turns),
+                        pinned_file_paths=agent_pinned_file_paths(turns, pinned_paths, pinned_turn_numbers),
                     )
                     reasoning_items = execution.reasoning_items
                 else:
@@ -3450,6 +3654,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
             execution = apply_agent_tool_result(
                 state, tool_call, execution, state_turn=int(model_result.turn_dir.name),
                 tool_call_index=tool_call_index, turn_unix_time=model_result.turn_unix_time,
+                file_context_ids=settings.file_context_ids,
             )
             tool_output = execution.output
             if (

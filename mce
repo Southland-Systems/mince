@@ -50,6 +50,7 @@ from mceagent_spec import (
     AgentServices,
     ReusedAgentHistory,
     agent_expires_in_turns_schema,
+    agent_initial_pinned_file_paths,
     agent_profile_type_choices,
     handle_agent_profile_edit,
     handle_agent_profile_list,
@@ -2275,7 +2276,10 @@ def parse_args() -> argparse.Namespace:
         "-f",
         "--files",
         nargs="+",
-        help="Files to include as context (use - for STDIN)",
+        help=(
+            "Files to include as context (use - for STDIN); "
+            "pinned in agent mode"
+        ),
     )
 
     files_group.add_argument(
@@ -2284,7 +2288,10 @@ def parse_args() -> argparse.Namespace:
         nargs="+",
         action="extend",
         type=Path,
-        help="Read context file paths from one or more list files",
+        help=(
+            "Read context file paths from one or more list files; "
+            "listed files are pinned in agent mode"
+        ),
     )
 
     parser.add_argument(
@@ -3794,6 +3801,13 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
                 model=model,
                 file_context_ids=agent_file_context_ids if agent_mode else None,
             )
+            if agent_mode:
+                request_prompts = partial(
+                    request_prompts,
+                    pinned_file_paths=set(agent_initial_pinned_file_paths(
+                        args, context_sections
+                    )),
+                )
             context = "\n".join(
                 section for _, section in context_sections
             )

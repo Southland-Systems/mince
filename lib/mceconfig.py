@@ -1590,7 +1590,10 @@ CONFIG_DIR = APP_DIR / "conf"
 DEFAULT_CONFIG_FILE = CONFIG_DIR / "config.json"
 
 DEFAULT_SYSTEM_PROMPT = "You are a concise and technically accurate software engineering assistant."
-DEFAULT_LINENUM_SYSTEM_PROMPT = "Remove the line number and single space from the start of each line when using file context from `<files>`."
+DEFAULT_LINENUM_SYSTEM_PROMPT = (
+    "Remove the line number and single space from the start of each line "
+    "when using file context from `<files>` or `<pinned_files>`."
+)
 DEFAULT_PLAN_SYSTEM_PROMPT = "Create a clear, self-contained AI prompt for the next step and design it only for the provided context and task. Return only the prompt, without commentary or code fences."
 DEFAULT_PROMPT_LIBRARY_REFERENCES: dict[str, str] = {
     "system_prompt": "./mce_system.md",
