@@ -461,6 +461,7 @@ def run_tree_mode(
     initial_state_turn: int | None = None,
     agent_backup: AgentBackup | None = None,
     image_urls: tuple[str, ...] = (),
+    audio_urls: tuple[str, ...] = (),
 ) -> int:
     model = model_settings.model
     try:
@@ -699,6 +700,7 @@ def run_tree_mode(
                 request.log_request()
                 response_obj, result = request.call(
                     image_urls=image_urls,
+                    audio_urls=audio_urls,
                     response_format=response_format,
                     json_schema=json_schema,
                     retry=0,

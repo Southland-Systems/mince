@@ -35,6 +35,15 @@ STATE_SESSION_ARTIFACT = "request_files"
 STATE_RESUME_SESSION_ARTIFACT = "resume_session"
 STATE_RESUME_SESSION_TURN_ARTIFACT = "resume_session_turn"
 
+AUDIO_MIME_TYPES: dict[str, str] = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".webm": "audio/webm",
+    ".ogg": "audio/ogg",
+}
+AUDIO_INLINE_DATA_URL_LIMIT = 50 * 1024 * 1024
+
 
 def validate_storage_name(name: str, label: str = "name") -> str:
     name = name.strip()
@@ -79,16 +88,55 @@ def read_file(path: Path, *, raise_errors: bool = False) -> str:
         return f"ERROR: cannot read file {path} ({exc})"
 
 
+def load_file_data_url(
+    path: Path,
+    mime_type: str,
+    label: str,
+    *,
+    max_url_size: int | None = None,
+) -> str:
+    prefix = f"data:{mime_type};base64,"
+    try:
+        if max_url_size is None:
+            content = path.read_bytes()
+        else:
+            max_bytes = (max_url_size - len(prefix)) // 4 * 3
+            with path.open("rb") as file:
+                content = file.read(max_bytes + 1)
+            if len(content) > max_bytes:
+                raise ValueError(
+                    f"inline data URL exceeds {max_url_size // (1024 * 1024)} MiB"
+                )
+        base64_data = base64.b64encode(content).decode("ascii")
+    except Exception as exc:
+        raise ValueError(f"cannot read {label} {path} ({exc})") from exc
+    return f"{prefix}{base64_data}"
+
+
 def load_image_urls(file_paths: list[Path]) -> tuple[str, ...]:
-    image_urls: list[str] = []
+    return tuple(
+        load_file_data_url(
+            path, mimetypes.guess_type(path.name)[0] or "image/webp", "image"
+        )
+        for path in file_paths
+    )
+
+
+def load_audio_urls(file_paths: list[Path]) -> tuple[str, ...]:
+    audio_urls: list[str] = []
     for path in file_paths:
-        try:
-            base64_image = base64.b64encode(path.read_bytes()).decode("ascii")
-        except Exception as exc:
-            raise ValueError(f"cannot read image {path} ({exc})") from exc
-        mime_type = mimetypes.guess_type(path.name)[0] or "image/webp"
-        image_urls.append(f"data:{mime_type};base64,{base64_image}")
-    return tuple(image_urls)
+        mime_type = AUDIO_MIME_TYPES.get(path.suffix.lower())
+        if mime_type is None:
+            raise ValueError(
+                f"unsupported audio format: {path}; "
+                "use WAV, MP3, M4A, WebM, or Ogg "
+                "(raw PCM requires sample-rate metadata)"
+            )
+        audio_urls.append(load_file_data_url(
+            path, mime_type, "audio",
+            max_url_size=AUDIO_INLINE_DATA_URL_LIMIT,
+        ))
+    return tuple(audio_urls)
 
 
 def append_suffix_to_path(original_path: Path, suffix: str) -> Path:

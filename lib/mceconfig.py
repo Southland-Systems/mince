@@ -1731,6 +1731,7 @@ def _initialize_config() -> None:
         "files": "",
         "task_files": "",
         "images": "",
+        "audio": "",
         "response_format": "text",
         "response_json_repair": "off",
         "stream": "off",
@@ -1819,7 +1820,7 @@ def _initialize_config() -> None:
             "token_cost": parse_token_cost,
             **{
                 name: parse_config_files
-                for name in ("files", "task_files", "images")
+                for name in ("files", "task_files", "images", "audio")
             },
             "extra_body": parse_object_setting,
             **{
@@ -2151,7 +2152,7 @@ def init_config_interactive(
             ),
             "background": (
                 "Run Responses API requests in the background and wait for completion. "
-                "The API temporarily stores data even when api_log is off."
+                "Requires api_log on because background mode requires store=true."
             ),
             "background_window": (
                 "Background completion window: soonest, 2h, or 8h. "
@@ -2174,8 +2175,10 @@ def init_config_interactive(
                 "0 or off disables them. PROFILE selects a configuration profile."
             ),
             "agent_compact_turns": (
-                "Minimum and mandatory turns between compactions: [MIN] [MAX], separated by spaces or colons. "
-                "Defaults: 5 0; MAX 0 disables mandatory compaction."
+                "Minimum and mandatory turns between compactions: [MIN] [MAX], "
+                "separated by spaces or colons. Defaults: 5 0; MIN 0 disables compaction; "
+                "MAX 0 disables mandatory compaction. Failed summaries defer compaction for MIN turns, "
+                "trimming context as needed."
             ),
             "agent_context_expires": "Agent context expiry: DEFAULT [MIN] [MAX] turns, separated by spaces or colons.",
             "line_numbers": "Prefix context files with line numbers; recommended on.",
@@ -2211,6 +2214,12 @@ def init_config_interactive(
                 "Image file paths separated by spaces, colons, or |; quote paths "
                 "containing separators. Sent as base64 without image processing."
             ),
+            "audio": (
+                "WAV, MP3, M4A, WebM, or Ogg file paths separated by spaces, colons, or |; "
+                "quote paths containing separators. Sent as inline base64 without processing, "
+                "up to 50 MiB per data URL. Requires an audio-capable Responses model. "
+                "Audio tokens are not included in token estimates."
+            ),
             "response_format": "Response format: text, JSON, or JSON Schema.",
             "response_json_repair": "Repair malformed JSON responses.",
             "stream": "Stream text responses as they are generated.",
@@ -2221,7 +2230,7 @@ def init_config_interactive(
             "log": "Log sessions to ~/.local/state/mince/logs.",
             "api_log": (
                 "Store requests and responses within the API. "
-                "Background requests still use temporary API storage when off."
+                "Must be on for background requests, which require store=true."
             ),
         }
         HELP_LINES = FormScreen.HELP_LINES + (
@@ -2293,7 +2302,7 @@ def init_config_interactive(
                 field.name in (
                     "agent_backup", "agent_compact_turns",
                     "agent_context_assist", "agent_prompt_assist",
-                    "files", "task_files", "images", "token_cost",
+                    "files", "task_files", "images", "audio", "token_cost",
                 )
                 and isinstance(value, (list, tuple))
             ):

@@ -849,6 +849,7 @@ def run_shell_mode(
     initial_reasoning_items: tuple[dict[str, Any], ...] = (),
     before_turn: Callable[[], Any] | None = None,
     image_urls: tuple[str, ...] = (),
+    audio_urls: tuple[str, ...] = (),
 ) -> int:
     model_settings = settings.model_settings
     model = model_settings.model
@@ -920,6 +921,7 @@ def run_shell_mode(
                 def request_response() -> tuple[str, Any]:
                     response_obj, response = request.call(
                         image_urls=image_urls,
+                        audio_urls=audio_urls,
                         response_format="schema",
                         json_schema=(
                             SHELL_COMMAND_SCHEMA

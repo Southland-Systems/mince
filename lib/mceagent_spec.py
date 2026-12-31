@@ -74,7 +74,7 @@ AGENT_CONTEXT_ASSIST_SYSTEM_PROMPT = (
     "`<file>`, not `tool_call_index`. A turn ID selects all history entries "
     "from that controller turn. Use empty arrays when no removal is warranted. "
     "Turn removal preserves loaded file context; newer turns are retained. "
-    "Removing an image-loading turn also removes its image attachments. "
+    "Removing an image- or audio-loading turn also removes its attachments. "
     "File removal affects context only, never disk. Only files present in the "
     "reviewed context and unchanged since that review are removed; changed "
     "or newly loaded files are retained. Explain requested removals in `summary`. "
@@ -135,7 +135,7 @@ AGENT_TOOL_CALL_PROTOCOL_SYSTEM_PROMPT = (
     "- Include `expires_in_turns` on every tool except `meta_task_list`.\n"
     "- Calls execute sequentially in the order returned, except `session` "
     "with `action=end` executes last.\n"
-    "- Combine tool calls together; perform as much work as possible each turn.\n"
+    "- Bundle multiple tool calls in one turn; perform as much work as possible each turn.\n"
     "- Put patch and other action calls before context-retention or removal calls.\n"
     "- A `session` end call may be bundled with other tool calls."
 )
@@ -186,6 +186,20 @@ AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT = (
     "- Attachments are retained with their loading turn. Use `expires_in_turns` "
     "and `meta_context_control` with `turn:N` to manage retention. Removing "
     "or compacting that turn also removes its image attachments."
+)
+AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT = (
+    "Audio context:\n"
+    "- Use `load_audio_from_storage` with `paths` to attach local WAV, MP3, "
+    "M4A, WebM, or Ogg recordings to subsequent model requests as "
+    "`input_audio` with an inline base64 `audio_url`, without processing.\n"
+    "- Each inline data URL must fit within 50 MiB. Use an audio-capable "
+    "Responses model. Raw PCM is not supported; supply a self-describing "
+    "container such as WAV instead. Audio tokens are not included in token estimates.\n"
+    "- Loaded audio is a snapshot, not refreshed text file context. Load it "
+    "again only after a relevant change or when needed after expiry.\n"
+    "- Attachments are retained with their loading turn. Use `expires_in_turns` "
+    "and `meta_context_control` with `turn:N` to manage retention. Removing "
+    "or compacting that turn also removes its audio attachments."
 )
 AGENT_PATCH_TOOL_CALL_SYSTEM_PROMPT = (
     "File edits:\n"
@@ -269,8 +283,8 @@ AGENT_REMOVE_FROM_CONTEXT_TOOL_CALL_SYSTEM_PROMPT = (
     "a non-empty `ids` array of integer `ID` attributes from `<agent_turn>` "
     "or `<file>`, respectively. Do not use `tool_call_index` or file paths.\n"
     "- Turn removal selects every history entry for each controller turn "
-    "and removes its image attachments, but retains its loaded file "
-    "context. File removal removes only the selected file context, "
+    "and removes its image and audio attachments, but retains its loaded "
+    "file context. File removal removes only the selected file context, "
     "never disk files.\n"
     "- Explicit removals also apply to pinned context. Reload a file with "
     "`load_file_from_storage` if its contents are needed again."
@@ -287,6 +301,7 @@ AGENT_TOOL_CALL_SYSTEM_PROMPTS: dict[str, str] = {
     "tool_call_progress": AGENT_TOOL_CALL_PROGRESS_SYSTEM_PROMPT,
     "tool_call_load_file_from_storage": AGENT_LOAD_FILE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_load_image_from_storage": AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT,
+    "tool_call_load_audio_from_storage": AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_patch": AGENT_PATCH_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_shell": AGENT_SHELL_TOOL_CALL_SYSTEM_PROMPT,
     "tool_call_meta_task_list": AGENT_META_TASK_LIST_TOOL_CALL_SYSTEM_PROMPT,
@@ -338,9 +353,11 @@ AGENT_STATE_TURN_ARTIFACTS = (
     "response_agent_meta_task_list",
     "response_agent_file_contexts",
     "response_agent_image_urls",
+    "response_agent_audio_urls",
 )
 AGENT_STATE_INDEXED_TURN_ARTIFACT_PATTERNS: dict[str, str] = {
     "response_agent_image_urls": r"response_agent_image_urls_[0-9]+",
+    "response_agent_audio_urls": r"response_agent_audio_urls_[0-9]+",
 }
 STATE_RESUMABLE_AGENT_TURN_ARTIFACTS = (
     "response",
@@ -792,6 +809,7 @@ AGENT_PATCH_TOOL = "patch"
 AGENT_SHELL_TOOL = "shell"
 AGENT_LOAD_FILE_FROM_STORAGE_TOOL = "load_file_from_storage"
 AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL = "load_image_from_storage"
+AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL = "load_audio_from_storage"
 AGENT_META_TASK_LIST_TOOL = "meta_task_list"
 AGENT_AGENT_TOOL = "agent"
 AGENT_SESSION_TOOL = "session"
@@ -882,6 +900,9 @@ AGENT_TOOL_ARGUMENT_SCHEMAS: dict[str, dict[str, Any]] = {
     AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL: agent_tool_argument_schema(
         AGENT_LOAD_FILE_FROM_STORAGE_CALL_ARGUMENT_SCHEMA
     ),
+    AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL: agent_tool_argument_schema(
+        AGENT_LOAD_FILE_FROM_STORAGE_CALL_ARGUMENT_SCHEMA
+    ),
     AGENT_META_TASK_LIST_TOOL: META_TASK_LIST_SCHEMA["schema"],
     AGENT_AGENT_TOOL: AGENT_AGENT_CALL_ARGUMENT_SCHEMA,
     AGENT_SESSION_TOOL: agent_tool_argument_schema(AGENT_SESSION_CALL_ARGUMENT_SCHEMA),
@@ -901,6 +922,9 @@ AGENT_TOOL_DESCRIPTIONS: dict[str, str] = {
     AGENT_LOAD_FILE_FROM_STORAGE_TOOL: "File context loading into `<files>` or `<pinned_files>`.",
     AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL: (
         "Local image attachment as `input_image` with `detail=high`."
+    ),
+    AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL: (
+        "Local WAV, MP3, M4A, WebM, or Ogg audio attachment as inline `input_audio`."
     ),
     AGENT_META_TASK_LIST_TOOL: "Persistent task list management into `<meta_task_list>` tag.",
     AGENT_AGENT_TOOL: "Agent controller continuation.",
@@ -1339,6 +1363,7 @@ class AgentTurn:
     state_turn: int | None = None
     tool_call_index: int = 0
     image_urls: tuple[str, ...] = ()
+    audio_urls: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1377,6 +1402,7 @@ class AgentToolExecution:
     meta_task_list: tuple[dict[str, Any], ...] | None = None
     reasoning_items: tuple[dict[str, Any], ...] = ()
     image_urls: tuple[str, ...] = ()
+    audio_urls: tuple[str, ...] = ()
 
 
 @dataclass
@@ -1449,6 +1475,7 @@ class AgentRunSettings:
     print_reasoning: bool
     suppress_response_output: bool
     image_urls: tuple[str, ...] = ()
+    audio_urls: tuple[str, ...] = ()
     task_file_prompt: TaskFilePrompt | None = None
     shell_timeout: int = 0
     shell_trace: bool = False
@@ -1482,6 +1509,7 @@ class AgentRunSettings:
     context_assist_require_compaction: bool = False
     context_assist_skip_next_interval: bool = False
     last_compaction_turn: int | None = None
+    compaction_retry_turn: int | None = None
     cumulative_stats: CumulativeStats = field(default_factory=CumulativeStats)
     session_stats: CumulativeStats | None = field(default=None, repr=False)
     prior_token_estimates: list[tuple[int, int]] = field(default_factory=list)
@@ -1644,6 +1672,7 @@ def restore_agent_runtime_state(
     settings.assist_last_turns = state["assist_last_turns"].copy()
     settings.assist_retry_turns = state["assist_retry_turns"].copy()
     settings.last_compaction_turn = state["last_compaction_turn"]
+    settings.compaction_retry_turn = state["compaction_retry_turn"]
     settings.pending_assists = {
         name: entry.copy() for name, entry in state["pending_assists"].items()
         if name != "prompt"
@@ -1838,6 +1867,7 @@ def parse_agent_tool_arguments(
             )
         if tool in (
             AGENT_LOAD_FILE_FROM_STORAGE_TOOL, AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
+            AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL,
         ):
             paths = value["paths"]
             if not isinstance(paths, list) or not paths:

@@ -29,6 +29,7 @@ from mceagent_spec import (
     AGENT_EXPIRES_IN_TURNS_DEFAULT,
     AGENT_EXPIRES_IN_TURNS_SCHEMA,
     AGENT_FILE_CONTEXT_TOKEN_RESERVE,
+    AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL,
     AGENT_LOAD_FILE_FROM_STORAGE_TOOL,
     AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
     AGENT_META_CONTEXT_CONTROL_TOOL,
@@ -123,6 +124,7 @@ from mcecore import (
     join_prompt_sections,
     last_completed_state_turn,
     limit_shell_output_for_context,
+    load_audio_urls,
     load_image_urls,
     load_state_reasoning_items,
     parse_file_contexts,
@@ -236,6 +238,7 @@ def write_state_agent_runtime_state(
         "context_assist_require_compaction": settings.context_assist_require_compaction,
         "context_assist_skip_next_interval": settings.context_assist_skip_next_interval,
         "last_compaction_turn": settings.last_compaction_turn,
+        "compaction_retry_turn": settings.compaction_retry_turn,
     }
     if turn_metadata is not None:
         write_state_artifact(
@@ -285,6 +288,7 @@ def load_state_agent_runtime_state(
             })
             state.setdefault("original_system_prompts", {})
             state.setdefault("last_compaction_turn", None)
+            state.setdefault("compaction_retry_turn", None)
         expected_fields = {
             "version", "turn_metadata", "prior_token_estimates",
             "file_context_ids",
@@ -298,6 +302,7 @@ def load_state_agent_runtime_state(
             "context_assist_summary",
             "context_assist_require_compaction",
             "context_assist_skip_next_interval", "last_compaction_turn",
+            "compaction_retry_turn",
         }
         if (
             not isinstance(state, dict)
@@ -319,10 +324,9 @@ def load_state_agent_runtime_state(
             raise ValueError("invalid file context IDs")
         if state["turn_metadata"] is not None and not isinstance(state["turn_metadata"], dict):
             raise ValueError("turn metadata must be an object")
-        if state["last_compaction_turn"] is not None and not is_integer(
-            state["last_compaction_turn"]
-        ):
-            raise ValueError("invalid last compaction turn")
+        for name in ("last_compaction_turn", "compaction_retry_turn"):
+            if state[name] is not None and not is_integer(state[name]):
+                raise ValueError(f"invalid {name.replace('_', ' ')}")
         for name in ("pending_revision_instruction", "context_assist_summary"):
             if not isinstance(state[name], str):
                 raise ValueError(f"{name} must be a string")
@@ -561,6 +565,7 @@ def format_agent_tool_call_for_output(
             )
     if tool_call.tool in (
         AGENT_LOAD_FILE_FROM_STORAGE_TOOL, AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL,
+        AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL,
     ):
         paths = call["paths"]
         path_text = "\n".join(f"[{index}] {path}" for index, path in enumerate(paths, start=1))
@@ -699,6 +704,7 @@ def record_agent_tool_history(
     state_turn: int | None = None,
     tool_call_index: int = 0,
     image_urls: tuple[str, ...] = (),
+    audio_urls: tuple[str, ...] = (),
 ) -> None:
     if readfile_contexts is not None:
         remove_agent_history_file_contexts(turns, {path for path, _ in readfile_contexts})
@@ -721,6 +727,7 @@ def record_agent_tool_history(
         expires_in_turns=tool_call.expires_in_turns,
         state_turn=state_turn, tool_call_index=tool_call_index,
         image_urls=image_urls,
+        audio_urls=audio_urls,
     ))
 
 
@@ -744,13 +751,24 @@ def agent_history_tool_content(turn: AgentTurn) -> str:
     return turn.output
 
 
-def agent_history_image_urls(turns: list[AgentTurn]) -> tuple[str, ...]:
+def agent_history_media_urls(
+    turns: list[AgentTurn],
+    media_type: str,
+) -> tuple[str, ...]:
     return tuple(dict.fromkeys(
-        image_url
+        media_url
         for turn in turns
         if turn.purge_in_turns is None
-        for image_url in turn.image_urls
+        for media_url in getattr(turn, f"{media_type}_urls")
     ))
+
+
+def agent_history_image_urls(turns: list[AgentTurn]) -> tuple[str, ...]:
+    return agent_history_media_urls(turns, "image")
+
+
+def agent_history_audio_urls(turns: list[AgentTurn]) -> tuple[str, ...]:
+    return agent_history_media_urls(turns, "audio")
 
 
 def agent_file_context_section(
@@ -869,7 +887,7 @@ def remove_agent_history_turn(turns: list[AgentTurn], turn_index: int, reason: s
     if turn.purge_in_turns is None:
         turns[turn_index] = replace(
             turn, purge_in_turns=AGENT_HISTORY_PURGE_IN_TURNS, removal_reason=reason,
-            image_urls=(),
+            image_urls=(), audio_urls=(),
         )
 
 
@@ -1391,36 +1409,59 @@ def load_reused_agent_readfile_contexts(
     return contexts if contexts is not None else load_state_agent_file_contexts(turn_dir)
 
 
+def load_reused_agent_media_urls(
+    turn_dir: Path,
+    tool_call: AgentToolCall,
+    output: str,
+    tool_call_index: int,
+    media_type: str,
+) -> tuple[str, ...]:
+    if (
+        tool_call.tool != f"load_{media_type}_from_storage"
+        or not output or output == AGENT_TOOL_NOT_EXECUTED_OUTPUT
+        or output.startswith("ERROR:")
+    ):
+        return ()
+    artifact_path = turn_dir / f"response_agent_{media_type}_urls_{tool_call_index}"
+    artifact = read_first_present_state_json_artifact(
+        (artifact_path,), f"agent {media_type} URLs must contain JSON"
+    )
+    if artifact is None:
+        raise ValueError(f"saved agent {media_type} URLs are missing: {artifact_path}")
+    media_urls = artifact[1]
+    if (
+        not isinstance(media_urls, list) or not media_urls
+        or any(
+            not isinstance(media_url, str)
+            or not media_url.startswith("data:")
+            or ";base64," not in media_url
+            for media_url in media_urls
+        )
+    ):
+        raise ValueError(f"invalid saved agent {media_type} URLs: {artifact_path}")
+    return tuple(media_urls)
+
+
 def load_reused_agent_image_urls(
     turn_dir: Path,
     tool_call: AgentToolCall,
     output: str,
     tool_call_index: int,
 ) -> tuple[str, ...]:
-    if (
-        tool_call.tool != AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL
-        or not output or output == AGENT_TOOL_NOT_EXECUTED_OUTPUT
-        or output.startswith("ERROR:")
-    ):
-        return ()
-    artifact_path = turn_dir / f"response_agent_image_urls_{tool_call_index}"
-    artifact = read_first_present_state_json_artifact(
-        (artifact_path,), "agent image URLs must contain JSON"
+    return load_reused_agent_media_urls(
+        turn_dir, tool_call, output, tool_call_index, "image"
     )
-    if artifact is None:
-        raise ValueError(f"saved agent images are missing: {artifact_path}")
-    image_urls = artifact[1]
-    if (
-        not isinstance(image_urls, list) or not image_urls
-        or any(
-            not isinstance(image_url, str)
-            or not image_url.startswith("data:")
-            or ";base64," not in image_url
-            for image_url in image_urls
-        )
-    ):
-        raise ValueError(f"invalid saved agent image URLs: {artifact_path}")
-    return tuple(image_urls)
+
+
+def load_reused_agent_audio_urls(
+    turn_dir: Path,
+    tool_call: AgentToolCall,
+    output: str,
+    tool_call_index: int,
+) -> tuple[str, ...]:
+    return load_reused_agent_media_urls(
+        turn_dir, tool_call, output, tool_call_index, "audio"
+    )
 
 
 def parse_reused_agent_tool_call_value(
@@ -1560,6 +1601,7 @@ def reused_agent_tool_execution(
     return AgentToolExecution(
         output, readfile_contexts=contexts, meta_task_list=snapshot,
         image_urls=load_reused_agent_image_urls(turn_dir, tool_call, output, tool_call_index),
+        audio_urls=load_reused_agent_audio_urls(turn_dir, tool_call, output, tool_call_index),
     )
 
 
@@ -1621,6 +1663,7 @@ def apply_agent_tool_result(
         preceding_patch_tool_call=preceding_patch_tool_call,
         state_turn=state_turn, tool_call_index=tool_call_index,
         image_urls=execution.image_urls,
+        audio_urls=execution.audio_urls,
     )
     if preceding_patch_tool_call is not None:
         return execution
@@ -1822,6 +1865,10 @@ def load_reused_agent_turn_metadata(
             readfile_contexts=readfile_contexts, state_turn=source_turn, tool_call_index=call_index,
             image_urls=(
                 load_reused_agent_image_urls(source_dir, tool_call, output, call_index)
+                if entry["purge_in_turns"] is None else ()
+            ),
+            audio_urls=(
+                load_reused_agent_audio_urls(source_dir, tool_call, output, call_index)
                 if entry["purge_in_turns"] is None else ()
             ),
         )
@@ -2118,7 +2165,7 @@ def apply_agent_context_summary(
             raise ValueError(f"summarized agent turn does not exist: turn:{number}")
         turns[number] = replace(
             turns[number], task="", context="", output="", readfile_contexts=(), purge_in_turns=0,
-            image_urls=(),
+            image_urls=(), audio_urls=(),
             removal_reason="This agent turn was removed by context management.",
         )
     pinned_turn_numbers.difference_update(summary.removed_turn_numbers)
@@ -2397,6 +2444,7 @@ def build_agent_context_window_prompts(
     current_turn: int | None = None,
     compact_turns: tuple[int, int] = DEFAULT_AGENT_COMPACT_TURNS,
     last_compaction_turn: int | None = None,
+    compaction_retry_turn: int | None = None,
     shell_networking: bool = False,
     tool_call_instructions: str = AGENT_TOOL_CALL_SYSTEM_PROMPT,
     task_priority_system_prompt: str = AGENT_TASK_PRIORITY_SYSTEM_PROMPT,
@@ -2457,6 +2505,40 @@ def build_agent_context_window_prompts(
             current_token_estimate = request_tokens
         return full_system_prompt, user_prompt, request_tokens
 
+    def trim_visible_context(
+        candidates_to_hide: Iterator[tuple[str, int]],
+    ) -> tuple[str, str, int]:
+        nonlocal visible_active_context, visible_summary
+        while True:
+            prompts = build_visible_prompts_with_token_estimate()
+            if prompts[2] <= token_limit:
+                return prompts
+            try:
+                kind, index = next(candidates_to_hide)
+            except StopIteration:
+                return prompts
+            if kind == "turn":
+                turn = context_turns[index]
+                if turn.tool_call.tool == AGENT_SHELL_TOOL and turn.output:
+                    def estimate_shell_context_tokens(output: str) -> int:
+                        context_turns[index] = replace(turn, output=output)
+                        return build_visible_prompts_with_token_estimate()[2]
+
+                    if estimate_shell_context_tokens("") <= token_limit:
+                        limited_output = limit_shell_output_for_context(
+                            turn.output, model, token_limit, estimate_context_tokens=estimate_shell_context_tokens
+                        )
+                        context_turns[index] = replace(turn, output=limited_output)
+                        continue
+                    context_turns[index] = turn
+                visible_turn_numbers.remove(index)
+            elif kind == "file":
+                visible_file_indexes.remove(index)
+            elif kind == "summary":
+                visible_summary = None
+            else:
+                visible_active_context = ""
+
     request_system_prompt, user_prompt, request_tokens = build_visible_prompts_with_token_estimate()
     if not limit_context:
         return request_system_prompt, user_prompt, None, None
@@ -2465,18 +2547,40 @@ def build_agent_context_window_prompts(
     ))
     minimum_turns, maximum_turns = compact_turns
     turns_since_compaction = (current_turn or 0) - (last_compaction_turn or 0)
-    compaction_allowed = last_compaction_turn is None or turns_since_compaction >= minimum_turns
+    compaction_deferred = (
+        compaction_retry_turn is not None and (current_turn or 0) < compaction_retry_turn
+    )
+    summary_allowed = minimum_turns > 0 and not compaction_deferred
+    compaction_allowed = summary_allowed and (
+        last_compaction_turn is None or turns_since_compaction >= minimum_turns
+    )
     compact_context = bool(candidates) and compaction_allowed and (
         require_compaction
         or maximum_turns > 0 and turns_since_compaction >= maximum_turns
         or token_limit - request_tokens <= AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE
     )
-    refresh_summary = refresh_summary or (
-        request_tokens > token_limit and bool(context_summary.content)
+    refresh_summary = summary_allowed and (
+        refresh_summary
+        or request_tokens > token_limit and bool(context_summary.content)
         and context_summary.generated_turn != (current_turn or 0) - 1
     )
     if not compact_context and not refresh_summary:
+        if compaction_deferred and request_tokens > token_limit:
+            request_system_prompt, user_prompt, request_tokens = trim_visible_context(
+                iter([*candidates, ("summary", 0)])
+            )
         if request_tokens > token_limit:
+            if not summary_allowed:
+                compaction_status = (
+                    "with compaction disabled (--agent-compact-turns MIN is 0)"
+                    if minimum_turns == 0
+                    else f"while compaction is deferred until turn {compaction_retry_turn}"
+                )
+                raise ValueError(
+                    f"Estimated agent input token count ({request_tokens}) exceeds "
+                    f"token limit ({token_limit}) {compaction_status}; reduce "
+                    "context or increase the token limit"
+                )
             if not compaction_allowed:
                 raise ValueError(
                     f"Estimated agent input token count ({request_tokens}) exceeds "
@@ -2506,41 +2610,18 @@ def build_agent_context_window_prompts(
     visible_file_indexes = all_visible_file_indexes.copy()
     visible_active_context = all_visible_active_context
     visible_summary = context_summary
-    summary_token_budget = min(AGENT_CONTEXT_SUMMARY_MAX_TOKENS, (token_limit - minimum_request_tokens) // 2)
+    summary_token_budget = min(AGENT_CONTEXT_SUMMARY_MAX_TOKENS, (token_limit - minimum_request_tokens) // 1)
     if summary_token_budget < 1024:
         raise ValueError("Token limit is too small for an agent context summary turn")
     summary_request = True
-    candidates_to_hide = iter(reversed(candidates))
-    while True:
-        request_system_prompt, user_prompt, request_tokens = build_visible_prompts_with_token_estimate()
-        if request_tokens <= token_limit:
-            break
-        try:
-            kind, index = next(candidates_to_hide)
-        except StopIteration:
-            raise ValueError(
-                f"Estimated agent context summary input token count ({request_tokens}) cannot be reduced below token limit "
-                f"({token_limit}); reduce the task or persistent context, or increase the token limit"
-            ) from None
-        if kind == "turn":
-            turn = context_turns[index]
-            if turn.tool_call.tool == AGENT_SHELL_TOOL and turn.output:
-                def estimate_shell_context_tokens(output: str) -> int:
-                    context_turns[index] = replace(turn, output=output)
-                    return build_visible_prompts_with_token_estimate()[2]
-
-                if estimate_shell_context_tokens("") <= token_limit:
-                    limited_output = limit_shell_output_for_context(
-                        turn.output, model, token_limit, estimate_context_tokens=estimate_shell_context_tokens
-                    )
-                    context_turns[index] = replace(turn, output=limited_output)
-                    continue
-                context_turns[index] = turn
-            visible_turn_numbers.remove(index)
-        elif kind == "file":
-            visible_file_indexes.remove(index)
-        else:
-            visible_active_context = ""
+    request_system_prompt, user_prompt, request_tokens = trim_visible_context(
+        reversed(candidates)
+    )
+    if request_tokens > token_limit:
+        raise ValueError(
+            f"Estimated agent context summary input token count ({request_tokens}) cannot be reduced below token limit "
+            f"({token_limit}); reduce the task or persistent context, or increase the token limit"
+        )
     compaction = None
     if compact_context:
         summarized_candidates = [
@@ -2699,6 +2780,7 @@ def request_agent_model(
     turn_metadata: dict[str, Any] | None = None,
     assist_type: str = "",
     image_urls: tuple[str, ...] = (),
+    audio_urls: tuple[str, ...] = (),
 ) -> AgentModelResult:
     response_tool_schema = AGENT_ASSIST_TOOL_SCHEMAS.get(assist_type)
     if assist_type and response_tool_schema is None:
@@ -2739,6 +2821,7 @@ def request_agent_model(
     def request_response() -> tuple[Any, str, tuple[AgentToolCall, ...]]:
         response_obj, response = request.call(
             image_urls=tuple(dict.fromkeys((*settings.image_urls, *image_urls))),
+            audio_urls=tuple(dict.fromkeys((*settings.audio_urls, *audio_urls))),
             image_detail="high", response_format="schema" if json_schema is not None else "text",
             json_schema=json_schema, retry=0, report_errors=False,
             parallel_tool_calls=False if response_tool_schema is not None else True if tools else None,
@@ -2781,8 +2864,12 @@ def request_agent_model(
                 response_obj, response, parsed_tool_calls = settings.services.execute_request(
                     request_response, retry=model_settings.retry,
                     operation_name=f"Agent {assist_type} assist request" if assist_type else "Agent request",
-                    report_errors=not assist_type, error_logger=append_log,
-                    retry_if=lambda exc: isinstance(exc, AgentControllerResponseError) or settings.services.is_temporary_error(exc),
+                    report_errors=not assist_type and summary_token_budget is None,
+                    error_logger=append_log,
+                    retry_if=lambda exc: (
+                        summary_token_budget is None and isinstance(exc, AgentControllerResponseError)
+                        or settings.services.is_temporary_error(exc)
+                    ),
                 )
             if turn_dir is not None and not assist_type:
                 settings.prior_token_estimates.append((current_turn, request.request_tokens))
@@ -2953,6 +3040,9 @@ class AgentAssist:
             image_urls=self.settings.image_urls + (
                 agent_history_image_urls(context_state.turns) if context_state is not None else ()
             ),
+            audio_urls=self.settings.audio_urls + (
+                agent_history_audio_urls(context_state.turns) if context_state is not None else ()
+            ),
             log_path=state_session_dir / str(current_turn) / "log" if self.settings.log_enabled else None,
             context_summary=replace(request_summary), file_context_ids=self.settings.file_context_ids.copy(),
             system_prompt_overrides=self.settings.system_prompt_overrides.copy(),
@@ -3074,6 +3164,7 @@ def run_agent_profile_tool(
     reasoning_items: tuple[dict[str, Any], ...] = (),
     image_urls: tuple[str, ...] = (),
     pinned_file_paths: set[str] | None = None,
+    audio_urls: tuple[str, ...] = (),
 ) -> AgentToolExecution:
     profiles = settings.agent_profiles
     if settings.agent_profile_default is not None:
@@ -3107,6 +3198,7 @@ def run_agent_profile_tool(
         result = request_agent_model(
             settings, worker_system_prompt, worker_user_prompt, task, json_schema=response_schema,
             record_state=False, reasoning_items=reasoning_items, image_urls=image_urls,
+            audio_urls=audio_urls,
         )
     except Exception as exc:
         return AgentToolExecution(f"ERROR: Agent profile tool failed: {exc}")
@@ -3140,26 +3232,52 @@ def run_agent_load_file_from_storage_tool(
     return AgentToolExecution("\n".join(section for _, section in sections), readfile_contexts=tuple(sections))
 
 
+def run_agent_load_media_from_storage_tool(
+    path_texts: list[str],
+    turn_dir: Path,
+    tool_call_index: int,
+    media_type: str,
+) -> AgentToolExecution:
+    tool_name = f"load_{media_type}_from_storage"
+    if not isinstance(path_texts, list) or not path_texts or any(not isinstance(path, str) for path in path_texts):
+        return AgentToolExecution(f"ERROR: {tool_name} tool received invalid paths.")
+    try:
+        paths = list(dict.fromkeys(resolve_context_file_paths(path_texts)))
+        load_urls = load_image_urls if media_type == "image" else load_audio_urls
+        media_urls = load_urls(paths)
+        write_state_artifact(
+            turn_dir, f"response_agent_{media_type}_urls_{tool_call_index}",
+            json.dumps(media_urls, ensure_ascii=False),
+        )
+    except Exception as exc:
+        return AgentToolExecution(f"ERROR: {tool_name} tool failed: {exc}")
+    label = "images" if media_type == "image" else "audio"
+    return AgentToolExecution(
+        f"Loaded {label} for subsequent model requests:\n" + "\n".join(str(path) for path in paths),
+        image_urls=media_urls if media_type == "image" else (),
+        audio_urls=media_urls if media_type == "audio" else (),
+    )
+
+
 def run_agent_load_image_from_storage_tool(
     settings: AgentRunSettings,
     path_texts: list[str],
     turn_dir: Path,
     tool_call_index: int = 0,
 ) -> AgentToolExecution:
-    if not isinstance(path_texts, list) or not path_texts or any(not isinstance(path, str) for path in path_texts):
-        return AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool received invalid paths.")
-    try:
-        paths = list(dict.fromkeys(resolve_context_file_paths(path_texts)))
-        image_urls = load_image_urls(paths)
-        write_state_artifact(
-            turn_dir, f"response_agent_image_urls_{tool_call_index}",
-            json.dumps(image_urls, ensure_ascii=False),
-        )
-    except Exception as exc:
-        return AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool failed: {exc}")
-    return AgentToolExecution(
-        "Loaded images for subsequent model requests:\n" + "\n".join(str(path) for path in paths),
-        image_urls=image_urls,
+    return run_agent_load_media_from_storage_tool(
+        path_texts, turn_dir, tool_call_index, "image"
+    )
+
+
+def run_agent_load_audio_from_storage_tool(
+    settings: AgentRunSettings,
+    path_texts: list[str],
+    turn_dir: Path,
+    tool_call_index: int = 0,
+) -> AgentToolExecution:
+    return run_agent_load_media_from_storage_tool(
+        path_texts, turn_dir, tool_call_index, "audio"
     )
 
 
@@ -3275,7 +3393,15 @@ def prepare_agent_context(settings: AgentRunSettings) -> AgentResultState:
 
 def prepare_agent_context_summary_request(settings: AgentRunSettings) -> bool:
     summary = settings.context_summary
-    return summary is not None and bool(summary.content) and summary.expires_in_turns <= 0 and summary.generated_turn != settings.state_turn - 1
+    return (
+        settings.agent_compact_turns[0] > 0
+        and (
+            settings.compaction_retry_turn is None
+            or settings.state_turn >= settings.compaction_retry_turn
+        )
+        and summary is not None and bool(summary.content)
+        and summary.expires_in_turns <= 0 and summary.generated_turn != settings.state_turn - 1
+    )
 
 
 def build_agent_controller_request(
@@ -3300,6 +3426,7 @@ def build_agent_controller_request(
         require_compaction=settings.context_assist_require_compaction, advance_expirations=advance_expirations,
         refresh_summary=refresh_summary, limit_context=limit_context, current_turn=settings.state_turn,
         compact_turns=settings.agent_compact_turns, last_compaction_turn=settings.last_compaction_turn,
+        compaction_retry_turn=settings.compaction_retry_turn,
         shell_networking=settings.shell_networking,
         tool_call_instructions=agent_controller_tool_call_instructions(settings),
         task_priority_system_prompt=prompts["task_priority_system_prompt"], summary_system_prompt=prompts["context_summary_system_prompt"],
@@ -3458,12 +3585,27 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 refresh_summary = prepare_agent_context_summary_request(settings)
                 request = build_request(refresh_summary)
                 settings.context = current_file_context()
-            result = request_agent_model(
-                settings, request.system_prompt, request.user_prompt, state.active_task, tools=request.tools,
-                summary_token_budget=request.summary_token_budget, reasoning_items=reasoning_items,
-                turn_metadata=build_agent_turn_metadata(state),
-                image_urls=agent_history_image_urls(turns),
-            )
+            try:
+                result = request_agent_model(
+                    settings, request.system_prompt, request.user_prompt, state.active_task, tools=request.tools,
+                    summary_token_budget=request.summary_token_budget, reasoning_items=reasoning_items,
+                    turn_metadata=build_agent_turn_metadata(state),
+                    image_urls=agent_history_image_urls(turns),
+                    audio_urls=agent_history_audio_urls(turns),
+                )
+            except Exception as exc:
+                if request.summary_token_budget is None:
+                    raise
+                minimum_turns = settings.agent_compact_turns[0]
+                settings.compaction_retry_turn = settings.state_turn + minimum_turns
+                checkpoint_runtime_state()
+                print(
+                    "WARNING: Agent context summary generation failed; "
+                    f"skipping compaction for {minimum_turns} turns "
+                    f"(until turn {settings.compaction_retry_turn}): {format_exception_message(exc)}",
+                    file=sys.stderr,
+                )
+                continue
             reasoning_items = result.reasoning_items
             if result.turn_dir is None:
                 raise ValueError("agent controller request did not create a state turn")
@@ -3479,6 +3621,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 pinned_paths, pinned_turn_numbers, current_turn=int(result.turn_dir.name),
                 expires_in_turns=settings.agent_context_expires[0], compaction=request.compaction,
             )
+            settings.compaction_retry_turn = None
             if request.compaction is not None:
                 settings.last_compaction_turn = int(result.turn_dir.name)
                 settings.context_assist_require_compaction = False
@@ -3603,12 +3746,19 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                     execution = AgentToolExecution(f"ERROR: {AGENT_LOAD_FILE_FROM_STORAGE_TOOL} tool received no paths.")
                 else:
                     execution = run_agent_load_file_from_storage_tool(settings, arguments.get("paths"), estimate_context_tokens=estimate_loaded_context_tokens)
-            elif tool_call.tool == AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL:
+            elif tool_call.tool in (
+                AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL, AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL,
+            ):
                 arguments = tool_call.arguments
                 if arguments is None:
-                    execution = AgentToolExecution(f"ERROR: {AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL} tool received no paths.")
+                    execution = AgentToolExecution(f"ERROR: {tool_call.tool} tool received no paths.")
                 else:
-                    execution = run_agent_load_image_from_storage_tool(
+                    load_media = (
+                        run_agent_load_image_from_storage_tool
+                        if tool_call.tool == AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL
+                        else run_agent_load_audio_from_storage_tool
+                    )
+                    execution = load_media(
                         settings, arguments.get("paths"), model_result.turn_dir,
                         tool_call_index=tool_call_index,
                     )
@@ -3644,6 +3794,7 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                     execution = run_agent_profile_tool(
                         settings, tool_call.profile_name, tool_call.task, tool_context,
                         reasoning_items=reasoning_items, image_urls=agent_history_image_urls(turns),
+                        audio_urls=agent_history_audio_urls(turns),
                         pinned_file_paths=agent_pinned_file_paths(turns, pinned_paths, pinned_turn_numbers),
                     )
                     reasoning_items = execution.reasoning_items
