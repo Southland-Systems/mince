@@ -1115,7 +1115,7 @@ def create_openai_client(settings: ModelSettings) -> OpenAI:
             base_url=settings.openai_base_url,
             project=settings.openai_project or None,
             organization=settings.openai_organization or None,
-            timeout=settings.llm_timeout,
+            timeout=settings.timeout,
             max_retries=0,
             http_client=http_client,
         )
@@ -1810,6 +1810,10 @@ CLI_COMPATIBILITY_OPTIONS: dict[str, tuple[str, bool]] = {
     "--openai-reasoning": ("--reasoning", False),
     "--openai-extra-body": ("--extra-body", False),
     "--show-profiles": ("--print-profiles", False),
+    "--llm-timeout": ("--timeout", True),
+    "--patch-branch": ("--branch", True),
+    "--patch-merge": ("--branch-merge", True),
+    "--patch-branch-remove": ("--branch-remove", True),
 }
 
 
@@ -2033,12 +2037,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="Maximum output tokens the LLM will use (65534)",
     )
-    parser.add_argument(
-        "--llm-timeout",
+    register_argument(
+        parser,
+        "--timeout",
         metavar="SECONDS",
         type=int,
-        help="Timeout for the API request (300)",
+        help="Timeout for each API HTTP request in seconds (300)",
     )
+    add_legacy_argument(parser, "--llm-timeout")
     parser.add_argument(
         "--retry",
         metavar="COUNT",
@@ -2250,8 +2256,9 @@ def parse_args() -> argparse.Namespace:
             "Set minimum and mandatory turns between compactions as [MIN] [MAX], "
             "separated by spaces or colons "
             f"(default: {DEFAULT_CONFIG['agent_compact_turns']}; "
-            "MIN 0 disables compaction; MAX 0 disables mandatory compaction). "
-            "Failed summaries defer compaction for MIN turns, trimming context as needed"
+            "MIN 0 disables summary compaction, not context pruning; "
+            "MAX 0 disables mandatory compaction). Context is pruned in advance "
+            "to reserve response headroom. Failed summaries defer compaction for MIN turns"
         ),
     )
     parser.add_argument(
@@ -2520,9 +2527,10 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    parser.add_argument(
-        '--patch-branch',
+    register_argument(
+        parser,
         '--branch',
+        dest='patch_branch',
         nargs='?',
         const=PATCH_BRANCH_DEFAULT_NAME,
         default=None,
@@ -2532,26 +2540,31 @@ def parse_args() -> argparse.Namespace:
             '(default: mcebranch)'
         ),
     )
+    add_legacy_argument(parser, '--patch-branch')
 
-    parser.add_argument(
+    register_argument(
+        parser,
         '-D',
-        '--patch-branch-remove',
         '--branch-remove',
+        dest='patch_branch_remove',
         nargs='?',
         const=PATCH_BRANCH_DEFAULT_NAME,
         default=None,
         metavar='NAME',
-        help='Remove a patch branch (default: mcebranch)',
+        help='Remove a patch or agent branch (default: mcebranch)',
     )
+    add_legacy_argument(parser, '--patch-branch-remove')
 
-    parser.add_argument(
+    register_argument(
+        parser,
         '-M',
-        '--patch-merge',
         '--branch-merge',
+        dest='patch_merge',
         nargs='+',
         metavar='TEXT',
-        help='Merge an existing patch branch with the supplied commit message',
+        help='Merge an existing patch or agent branch with the supplied commit message',
     )
+    add_legacy_argument(parser, '--patch-merge')
 
     register_argument(
         parser,
@@ -3028,8 +3041,8 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             ("--tree-show-only", args.tree_show_only),
             ("--list-models", args.list_models),
             ("--estimate-only", args.estimate_only),
-            ("--patch-branch-remove", args.patch_branch_remove is not None),
-            ("--patch-merge", args.patch_merge is not None),
+            ("--branch-remove", args.patch_branch_remove is not None),
+            ("--branch-merge", args.patch_merge is not None),
             ("--remove-expired-data", args.remove_expired_data is not None),
             ("--log-view", args.log_view is not None),
             ("--tree-view", args.tree_view is not None),
@@ -3097,8 +3110,8 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             )
         ):
             print(
-                'ERROR: --patch-branch-remove cannot be combined with '
-                'patch, ask, task, or another patch branch option',
+                'ERROR: --branch-remove cannot be combined with '
+                'patch, ask, task, or another branch option',
                 file=sys.stderr,
             )
             return 1
@@ -3122,14 +3135,14 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
             )
         ):
             print(
-                'ERROR: --patch-merge cannot be combined with ask, task, or --patch',
+                'ERROR: --branch-merge cannot be combined with ask, task, or --patch',
                 file=sys.stderr,
             )
             return 1
         merge_commit_message = ' '.join(args.patch_merge).strip()
         if not merge_commit_message:
             print(
-                'ERROR: --patch-merge commit message cannot be empty',
+                'ERROR: --branch-merge commit message cannot be empty',
                 file=sys.stderr,
             )
             return 1
@@ -3423,7 +3436,7 @@ def run_main(cumulative_stats: CumulativeStats) -> int:
         print("ERROR: --patch does not support STDIN in --files", file=sys.stderr)
         return 1
     if patch_branch_mode and not (patch_mode or agent_mode):
-        print('ERROR: --patch-branch requires --patch or --agent', file=sys.stderr)
+        print('ERROR: --branch requires --patch or --agent', file=sys.stderr)
         return 1
     if patch_branch_mode:
         try:

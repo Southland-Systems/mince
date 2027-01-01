@@ -631,6 +631,21 @@ class ConfigStore:
                 f"invalid inherited profile name: {value!r}"
             ) from exc
 
+    def normalize_keys(self, config: dict[str, Any]) -> dict[str, Any]:
+        normalized_config = config.copy()
+        for deprecated, replacement in self.deprecated_keys.items():
+            if deprecated not in normalized_config:
+                continue
+            if replacement is not None:
+                _warn(
+                    self.warning_handler,
+                    f"{deprecated} is deprecated; use {replacement} instead.",
+                )
+                if replacement not in normalized_config:
+                    normalized_config[replacement] = normalized_config[deprecated]
+            del normalized_config[deprecated]
+        return normalized_config
+
     def normalize_document(
         self,
         config: dict[str, Any],
@@ -638,13 +653,7 @@ class ConfigStore:
         *,
         repair_invalid: bool = False,
     ) -> dict[str, Any]:
-        normalized_config = config.copy()
-        for deprecated, replacement in self.deprecated_keys.items():
-            if deprecated not in normalized_config:
-                continue
-            if replacement is not None and replacement not in normalized_config:
-                normalized_config[replacement] = normalized_config[deprecated]
-            del normalized_config[deprecated]
+        normalized_config = self.normalize_keys(config)
         parent_name = self.inherit_profile_name(normalized_config, path)
         fallback = (
             "inherited value" if parent_name is not None else "built-in default"
@@ -909,6 +918,11 @@ class ConfigStore:
         if not name:
             raise ValueError("configuration name cannot be empty")
         canonical_name = self.deprecated_keys.get(name) or name
+        if canonical_name != name:
+            _warn(
+                self.warning_handler,
+                f"{name} is deprecated; use {canonical_name} instead.",
+            )
         if canonical_name in self.managed_assignment_keys:
             raise ValueError(self.managed_assignment_keys[canonical_name])
         return canonical_name
@@ -926,7 +940,11 @@ class ConfigStore:
         name = name.strip()
         canonical_name = self.canonical_assignment_name(name)
         raw_value = raw_value.strip()
-        if name in self.deprecated_keys and name not in config:
+        if (
+            name in self.deprecated_keys
+            and self.deprecated_keys[name] is None
+            and name not in config
+        ):
             raise ValueError(
                 f"{name} is deprecated and is not present in the config"
             )
@@ -1644,6 +1662,7 @@ DEPRECATED_CONFIG_KEYS: dict[str, str | None] = {
     "openai_service_tier": "service_tier",
     "openai_reasoning": "reasoning",
     "openai_extra_body": "extra_body",
+    "llm_timeout": "timeout",
     "contain_networking": "shell_networking",
     "system_prompt_with_task": None,
     "patch_save": None,
@@ -1736,7 +1755,7 @@ def _initialize_config() -> None:
         "response_json_repair": "off",
         "stream": "off",
         "response_verbosity": "off",
-        "llm_timeout": 300,
+        "timeout": 300,
         "retry": DEFAULT_RETRY_COUNT,
         "extra_body": "",
         "log": "on",
@@ -1767,7 +1786,7 @@ def _initialize_config() -> None:
                 "explicit_prompt_cache": "on",
                 "patch": "on",
                 "patch_review": "on",
-                "llm_timeout": 1800,
+                "timeout": 1800,
                 "prompt_expansion": "on",
             },
             "planpatch": {
@@ -1775,7 +1794,7 @@ def _initialize_config() -> None:
                 "plan": "on",
                 "patch": "on",
                 "patch_review": "on",
-                "llm_timeout": 1800,
+                "timeout": 1800,
                 "prompt_expansion": "on",
             },
             "shell": BUILTIN_SHELL_CONFIG_PROFILE,
@@ -1825,7 +1844,7 @@ def _initialize_config() -> None:
             "extra_body": parse_object_setting,
             **{
                 name: partial(parse_config_integer, positive=True)
-                for name in ("token_limit", "max_output_tokens", "llm_timeout")
+                for name in ("token_limit", "max_output_tokens", "timeout")
             },
             **{
                 name: partial(parse_string, strip=True, nonempty=True)
@@ -1876,12 +1895,14 @@ def _initialize_config() -> None:
 
 def parse_config_value(name: str, value: Any) -> Any:
     _initialize_config()
-    return CONFIG_VALUES.parse_value(name, value)
+    return CONFIG_VALUES.parse_value(
+        DEPRECATED_CONFIG_KEYS.get(name) or name, value
+    )
 
 
 def parse_config_values(config: dict[str, Any]) -> dict[str, Any]:
     _initialize_config()
-    return CONFIG_VALUES.parse_values(config)
+    return CONFIG_VALUES.parse_values(CONFIG_STORE.normalize_keys(config))
 
 
 def get_profile_path(name: str) -> Path:
@@ -1995,6 +2016,7 @@ def resolve_runtime_config(
     args: argparse.Namespace,
 ) -> dict[str, Any]:
     _initialize_config()
+    config = CONFIG_STORE.normalize_keys(config)
     resolved_config = config.copy()
     for name, default in DEFAULT_CONFIG.items():
         override = (
@@ -2176,9 +2198,10 @@ def init_config_interactive(
             ),
             "agent_compact_turns": (
                 "Minimum and mandatory turns between compactions: [MIN] [MAX], "
-                "separated by spaces or colons. Defaults: 5 0; MIN 0 disables compaction; "
-                "MAX 0 disables mandatory compaction. Failed summaries defer compaction for MIN turns, "
-                "trimming context as needed."
+                "separated by spaces or colons. Defaults: 5 0; MIN 0 disables summary "
+                "compaction, not context pruning; MAX 0 disables mandatory compaction. "
+                "Context is pruned in advance to reserve response headroom. "
+                "Failed summaries defer compaction for MIN turns."
             ),
             "agent_context_expires": "Agent context expiry: DEFAULT [MIN] [MAX] turns, separated by spaces or colons.",
             "line_numbers": "Prefix context files with line numbers; recommended on.",
@@ -2224,7 +2247,7 @@ def init_config_interactive(
             "response_json_repair": "Repair malformed JSON responses.",
             "stream": "Stream text responses as they are generated.",
             "response_verbosity": "Verbosity level for text responses.",
-            "llm_timeout": "API timeout in seconds; must be positive.",
+            "timeout": "API HTTP request timeout in seconds; must be positive.",
             "retry": "Maximum attempts for transient API failures; 0 or 1 disables retries.",
             "extra_body": "Custom model parameters as key=value pairs or a JSON object.",
             "log": "Log sessions to ~/.local/state/mince/logs.",
@@ -2465,6 +2488,8 @@ def handle_get_config(
 ) -> int:
     config = merged_config(config_path)
     name = str(requested_name or "").strip()
+    if DEPRECATED_CONFIG_KEYS.get(name) is not None:
+        name = CONFIG_STORE.canonical_assignment_name(name)
     if name:
         if name not in config:
             print(f"ERROR: Configuration value '{name}' does not exist.", file=sys.stderr)
@@ -2726,7 +2751,7 @@ def model_settings_from_config(
         reasoning_mode=config["reasoning_mode"],
         explicit_prompt_cache=config["explicit_prompt_cache"],
         extra_body=config["extra_body"],
-        llm_timeout=config["llm_timeout"],
+        timeout=config["timeout"],
         retry=config["retry"],
         safety_identifier=config["safety_identifier"],
         api_log=config["api_log"],

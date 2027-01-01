@@ -436,7 +436,7 @@ class ModelSettings:
     openai_reasoning: str | None
     reasoning_mode: str
     extra_body: dict[str, Any]
-    llm_timeout: int
+    timeout: int
     safety_identifier: Any
     api_log: bool
     retry: int = DEFAULT_RETRY_COUNT

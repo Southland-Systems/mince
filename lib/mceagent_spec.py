@@ -332,7 +332,7 @@ BUILTIN_AGENT_CONFIG_PROFILE: dict[str, Any] = {
     "explicit_prompt_cache": "on",
     "agent": "on",
     "shell_timeout": 300,
-    "llm_timeout": 1800,
+    "timeout": 1800,
     "prompt_expansion": "on",
 }
 STATE_META_TASK_LIST_ARTIFACT = "meta_task_list"

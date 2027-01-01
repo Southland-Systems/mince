@@ -2342,6 +2342,7 @@ def format_agent_token_estimate_context(
     token_limit: int,
     prior_token_estimates: list[tuple[int, int]] | None = None,
     current_turn: int | None = None,
+    response_token_estimate: int = 0,
 ) -> str:
     estimates = (prior_token_estimates or [])[-AGENT_PRIOR_TOKEN_ESTIMATES_MAX_TURNS:]
     prior_lines = "\n".join(f"{turn} {estimate}" for turn, estimate in sorted(estimates, reverse=True))
@@ -2349,6 +2350,8 @@ def format_agent_token_estimate_context(
         current_turn = estimates[-1][0] + 1 if estimates else 0
     return (
         f"<current_token_estimate token_estimate='{current_token_estimate}' "
+        f"response_token_estimate='{response_token_estimate}' "
+        f"usable_input_token_limit='{max(0, token_limit - response_token_estimate)}' "
         f"token_limit='{token_limit}' turn='{current_turn}'/>\n"
         f"<prior_token_estimates>\n{prior_lines}\n</prior_token_estimates>"
     )
@@ -2417,6 +2420,23 @@ def build_agent_request_prompts(
     ), data_prompt
 
 
+def estimate_agent_response_tokens(model: str, turns: list[AgentTurn], token_limit: int) -> int:
+    encoding = token_encoding_for_model(model)
+    estimates: dict[int, int] = {}
+    for index in reversed(agent_history_turn_numbers(turns)):
+        turn = turns[index]
+        number = agent_controller_turn_number(turn, index)
+        if number not in estimates and len(estimates) >= 3:
+            break
+        turn = limit_agent_shell_turn_for_context(turn, model, token_limit)
+        content = format_agent_history([turn], turn_numbers=[index], model=model)
+        estimates[number] = estimates.get(number, 0) + len(encoding.encode(content))
+    return min(
+        max(0, token_limit // 4),
+        max(AGENT_FILE_CONTEXT_TOKEN_RESERVE, max(estimates.values(), default=0)),
+    )
+
+
 def build_agent_context_window_prompts(
     *,
     model: str,
@@ -2449,6 +2469,9 @@ def build_agent_context_window_prompts(
     tool_call_instructions: str = AGENT_TOOL_CALL_SYSTEM_PROMPT,
     task_priority_system_prompt: str = AGENT_TASK_PRIORITY_SYSTEM_PROMPT,
     summary_system_prompt: str = AGENT_SUMMARY_INSTRUCTIONS,
+    prune_context: Callable[
+        [AgentContextCompaction, list[AgentTurn], bool], None
+    ] | None = None,
 ) -> tuple[str, str, int | None, AgentContextCompaction | None]:
     if controller_tools is None:
         controller_tools = AGENT_TOOL_SCHEMAS
@@ -2463,6 +2486,8 @@ def build_agent_context_window_prompts(
         advance_agent_file_context_expirations(file_contexts, file_expires_in_turns, pinned_paths)
     context_turns = [limit_agent_shell_turn_for_context(turn, model, token_limit) if limit_context else turn for turn in turns]
     controller_context_turns = context_turns.copy()
+    response_token_estimate = estimate_agent_response_tokens(model, context_turns, token_limit)
+    context_token_limit = max(0, token_limit - response_token_estimate)
     visible_turn_numbers = set(agent_history_turn_numbers(turns))
     turn_numbers = list(range(len(turns)))
     visible_file_indexes = set(range(len(file_contexts)))
@@ -2485,6 +2510,7 @@ def build_agent_context_window_prompts(
             context_summary=visible_summary, context_assist_summary=context_assist_summary,
             revision_instruction=revision_instruction, hook_contents=hook_contents, meta_task_list=meta_task_list,
             current_token_estimate=current_token_estimate, token_limit=token_limit,
+            response_token_estimate=response_token_estimate,
             prior_token_estimates=prior_token_estimates, current_unix_time=current_unix_time,
             current_turn=current_turn, summary_request=summary_request, model=model,
             shell_networking=shell_networking,
@@ -2507,11 +2533,12 @@ def build_agent_context_window_prompts(
 
     def trim_visible_context(
         candidates_to_hide: Iterator[tuple[str, int]],
+        token_budget: int,
     ) -> tuple[str, str, int]:
         nonlocal visible_active_context, visible_summary
         while True:
             prompts = build_visible_prompts_with_token_estimate()
-            if prompts[2] <= token_limit:
+            if prompts[2] <= token_budget:
                 return prompts
             try:
                 kind, index = next(candidates_to_hide)
@@ -2524,9 +2551,9 @@ def build_agent_context_window_prompts(
                         context_turns[index] = replace(turn, output=output)
                         return build_visible_prompts_with_token_estimate()[2]
 
-                    if estimate_shell_context_tokens("") <= token_limit:
+                    if estimate_shell_context_tokens("") <= token_budget:
                         limited_output = limit_shell_output_for_context(
-                            turn.output, model, token_limit, estimate_context_tokens=estimate_shell_context_tokens
+                            turn.output, model, token_budget, estimate_context_tokens=estimate_shell_context_tokens
                         )
                         context_turns[index] = replace(turn, output=limited_output)
                         continue
@@ -2545,6 +2572,46 @@ def build_agent_context_window_prompts(
     candidates = list(agent_context_removal_candidates(
         file_contexts, turns, file_expires_in_turns, pinned_paths, pinned_turn_numbers, visible_active_context
     ))
+
+    def build_pruned_controller_prompts() -> tuple[
+        str, str, int | None, AgentContextCompaction | None,
+    ]:
+        nonlocal context_turns, visible_turn_numbers, visible_file_indexes
+        nonlocal visible_active_context, visible_summary, summary_request
+        context_turns = controller_context_turns.copy()
+        visible_turn_numbers = set(agent_history_turn_numbers(turns))
+        visible_file_indexes = set(range(len(file_contexts)))
+        visible_active_context = "" if active_context_checksum == context_summary.active_context_checksum else active_context
+        visible_summary = context_summary
+        summary_request = False
+        request_system_prompt, user_prompt, request_tokens = trim_visible_context(
+            iter([*candidates, ("summary", 0)]), context_token_limit
+        )
+        if request_tokens > token_limit:
+            raise ValueError(
+                f"Estimated agent input token count ({request_tokens}) cannot "
+                f"be reduced below token limit ({token_limit}); reduce the task, "
+                "system prompts, or persistent context, or increase the token limit"
+            )
+        if prune_context is not None:
+            prune_context(
+                AgentContextCompaction(
+                    removed_file_paths=tuple(
+                        path for index, (path, _) in enumerate(file_contexts)
+                        if index not in visible_file_indexes
+                    ),
+                    removed_turn_numbers=tuple(
+                        index for index in agent_history_turn_numbers(turns)
+                        if index not in visible_turn_numbers
+                    ),
+                    active_context_checksum=(
+                        active_context_checksum if active_context and not visible_active_context else ""
+                    ),
+                ),
+                context_turns, visible_summary is None,
+            )
+        return request_system_prompt, user_prompt, None, None
+
     minimum_turns, maximum_turns = compact_turns
     turns_since_compaction = (current_turn or 0) - (last_compaction_turn or 0)
     compaction_deferred = (
@@ -2557,43 +2624,15 @@ def build_agent_context_window_prompts(
     compact_context = bool(candidates) and compaction_allowed and (
         require_compaction
         or maximum_turns > 0 and turns_since_compaction >= maximum_turns
-        or token_limit - request_tokens <= AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE
+        or request_tokens >= context_token_limit
     )
     refresh_summary = summary_allowed and (
         refresh_summary
-        or request_tokens > token_limit and bool(context_summary.content)
+        or request_tokens > context_token_limit and bool(context_summary.content)
         and context_summary.generated_turn != (current_turn or 0) - 1
     )
     if not compact_context and not refresh_summary:
-        if compaction_deferred and request_tokens > token_limit:
-            request_system_prompt, user_prompt, request_tokens = trim_visible_context(
-                iter([*candidates, ("summary", 0)])
-            )
-        if request_tokens > token_limit:
-            if not summary_allowed:
-                compaction_status = (
-                    "with compaction disabled (--agent-compact-turns MIN is 0)"
-                    if minimum_turns == 0
-                    else f"while compaction is deferred until turn {compaction_retry_turn}"
-                )
-                raise ValueError(
-                    f"Estimated agent input token count ({request_tokens}) exceeds "
-                    f"token limit ({token_limit}) {compaction_status}; reduce "
-                    "context or increase the token limit"
-                )
-            if not compaction_allowed:
-                raise ValueError(
-                    f"Estimated agent input token count ({request_tokens}) exceeds "
-                    f"token limit ({token_limit}) before the minimum compaction interval "
-                    f"({minimum_turns} turns) has elapsed; reduce context, lower "
-                    "--agent-compact-turns MIN, or increase the token limit"
-                )
-            raise ValueError(
-                f"Estimated agent input token count ({request_tokens}) cannot "
-                f"be reduced below token limit ({token_limit}); reduce the task "
-                "or persistent context, or increase the token limit"
-            )
-        return request_system_prompt, user_prompt, None, None
+        return build_pruned_controller_prompts()
     all_visible_turn_numbers = visible_turn_numbers.copy()
     all_visible_file_indexes = visible_file_indexes.copy()
     all_visible_active_context = visible_active_context
@@ -2610,18 +2649,17 @@ def build_agent_context_window_prompts(
     visible_file_indexes = all_visible_file_indexes.copy()
     visible_active_context = all_visible_active_context
     visible_summary = context_summary
-    summary_token_budget = min(AGENT_CONTEXT_SUMMARY_MAX_TOKENS, (token_limit - minimum_request_tokens) // 1)
+    summary_token_budget = min(
+        AGENT_CONTEXT_SUMMARY_MAX_TOKENS, context_token_limit - minimum_request_tokens
+    )
     if summary_token_budget < 1024:
-        raise ValueError("Token limit is too small for an agent context summary turn")
+        return build_pruned_controller_prompts()
     summary_request = True
     request_system_prompt, user_prompt, request_tokens = trim_visible_context(
-        reversed(candidates)
+        reversed(candidates), token_limit
     )
     if request_tokens > token_limit:
-        raise ValueError(
-            f"Estimated agent context summary input token count ({request_tokens}) cannot be reduced below token limit "
-            f"({token_limit}); reduce the task or persistent context, or increase the token limit"
-        )
+        return build_pruned_controller_prompts()
     compaction = None
     if compact_context:
         summarized_candidates = [
@@ -2631,10 +2669,7 @@ def build_agent_context_window_prompts(
             or kind == "active" and bool(visible_active_context)
         ]
         if not summarized_candidates:
-            raise ValueError(
-                "Available agent context entries cannot fit in a context summary request; "
-                "reduce the task or file sizes, or increase the token limit"
-            )
+            return build_pruned_controller_prompts()
         context_turns = controller_context_turns
         visible_turn_numbers = all_visible_turn_numbers.copy()
         visible_file_indexes = all_visible_file_indexes.copy()
@@ -2650,7 +2685,7 @@ def build_agent_context_window_prompts(
             minimum_request_tokens,
             min(
                 retained_request_tokens - int(token_limit * AGENT_CONTEXT_COMPACTION_TOKEN_FRACTION),
-                token_limit - summary_token_reserve - AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE,
+                context_token_limit - summary_token_reserve - AGENT_CONTEXT_SUMMARY_TOKEN_RESERVE,
             ),
         )
         removed_file_paths: list[str] = []
@@ -2702,6 +2737,7 @@ def build_agent_followup_prompts(
     summary_system_prompt: str = AGENT_SUMMARY_INSTRUCTIONS,
     shell_networking: bool = False,
     pinned_file_paths: set[str] | None = None,
+    response_token_estimate: int = 0,
 ) -> tuple[str, str]:
     instruction_parts = [
         tool_call_instructions,
@@ -2710,10 +2746,14 @@ def build_agent_followup_prompts(
     additional_parts: list[str] = []
     if current_token_estimate is not None and token_limit is not None:
         instruction_parts.append(
-            "Each line in `<prior_token_estimates>` has the format `TURN TOKENS`; entries are ordered newest to oldest."
+            "Each line in `<prior_token_estimates>` has the format `TURN TOKENS`; entries are ordered newest to oldest. "
+            "`response_token_estimate` reserves input space for the next turn's calls and results; "
+            "`usable_input_token_limit` is the input budget after that reserve. "
+            "Context may be pruned to this budget even when summary compaction is disabled."
         )
         additional_parts.append(format_agent_token_estimate_context(
-            current_token_estimate, token_limit, prior_token_estimates, current_turn=current_turn
+            current_token_estimate, token_limit, prior_token_estimates, current_turn=current_turn,
+            response_token_estimate=response_token_estimate,
         ))
     for content in hook_contents:
         additional_parts.append(format_context_entry("hook_script_output", content, model=model))
@@ -2794,7 +2834,7 @@ def request_agent_model(
         tools = [response_tool_schema]
     append_log = partial(append_session_log, settings.log_path, enabled=settings.log_enabled)
     model_settings = settings.model_settings
-    if summary_token_budget is not None:
+    if response_tool_schema is not None:
         model_settings = replace(model_settings, extra_body={
             name: value for name, value in (model_settings.extra_body or {}).items()
             if name not in ("tools", "tool_choice", "parallel_tool_calls")
@@ -3210,6 +3250,8 @@ def run_agent_load_file_from_storage_tool(
     path_texts: list[str],
     current_token_estimate: int = 0,
     estimate_context_tokens: Callable[[tuple[tuple[str, str], ...], str], int] | None = None,
+    *,
+    response_token_estimate: int | None = None,
 ) -> AgentToolExecution:
     if not isinstance(path_texts, list) or not path_texts or any(not isinstance(path, str) for path in path_texts):
         return AgentToolExecution(f"ERROR: {AGENT_LOAD_FILE_FROM_STORAGE_TOOL} tool received invalid paths.")
@@ -3217,12 +3259,16 @@ def run_agent_load_file_from_storage_tool(
     def estimate_file_context_tokens(contexts: tuple[tuple[str, str], ...]) -> int:
         return estimate_context_tokens(contexts, "\n".join(section for _, section in contexts)) if estimate_context_tokens is not None else 0
 
+    if response_token_estimate is None:
+        response_token_estimate = estimate_agent_response_tokens(
+            settings.model_settings.model, [], settings.token_limit
+        )
     try:
         sections = settings.services.build_context_sections(
             file_paths=list(dict.fromkeys(resolve_context_file_paths(path_texts))),
             max_file_size_kb=settings.max_file_size_kb, add_line_numbers=True,
             missing_file_expires_in_turns=settings.agent_context_expires[1], model=settings.model_settings.model,
-            token_limit=max(0, settings.token_limit - AGENT_FILE_CONTEXT_TOKEN_RESERVE),
+            token_limit=max(0, settings.token_limit - response_token_estimate),
             current_token_estimate=current_token_estimate, existing_context_sections=parse_file_contexts(settings.context) or (),
             file_context_ids=settings.file_context_ids,
             estimate_context_tokens=estimate_file_context_tokens if estimate_context_tokens is not None else None,
@@ -3326,6 +3372,8 @@ def run_agent_shell_tool(
 def load_agent_created_file_contexts(
     settings: AgentRunSettings, execution: AgentToolExecution, created_paths: tuple[str, ...],
     estimate_context_tokens: Callable[[tuple[tuple[str, str], ...], str], int] | None = None,
+    *,
+    response_token_estimate: int | None = None,
 ) -> AgentToolExecution:
     if not created_paths:
         return execution
@@ -3336,7 +3384,9 @@ def load_agent_created_file_contexts(
         return estimate_context_tokens(contexts, join_prompt_sections(execution.output, agent_readfile_error_output(context_output, contexts)))
 
     loaded = run_agent_load_file_from_storage_tool(
-        settings, list(created_paths), estimate_context_tokens=estimate_created_context_tokens if estimate_context_tokens is not None else None
+        settings, list(created_paths),
+        estimate_context_tokens=estimate_created_context_tokens if estimate_context_tokens is not None else None,
+        response_token_estimate=response_token_estimate,
     )
     return replace(
         execution, output=join_prompt_sections(execution.output, agent_readfile_error_output(loaded.output, loaded.readfile_contexts)),
@@ -3413,10 +3463,35 @@ def build_agent_controller_request(
         settings.agent_profiles, agent_expires_in_turns_schema(settings.agent_context_expires),
         default_profile=settings.agent_profile_default, prompt_overrides=settings.system_prompt_overrides,
     )
+    controller_tools = (settings.model_settings.extra_body or {}).get("tools", controller_tools)
+    if (
+        not isinstance(controller_tools, list) or not controller_tools
+        or any(not isinstance(tool, dict) for tool in controller_tools)
+    ):
+        raise ValueError("agent tools must be a non-empty array of objects")
+    file_contexts = state.file_contexts if state.file_contexts is not None else []
+
+    def prune_context(
+        pruning: AgentContextCompaction, context_turns: list[AgentTurn], clear_summary: bool,
+    ) -> None:
+        state.turns[:] = context_turns
+        apply_agent_context_summary(
+            AgentContextSummary(
+                removed_file_paths=pruning.removed_file_paths,
+                removed_turn_numbers=pruning.removed_turn_numbers,
+            ),
+            file_contexts, state.turns, state.file_expires_in_turns, state.pinned_paths, state.pinned_turn_numbers,
+        )
+        if pruning.active_context_checksum:
+            state.active_context = ""
+        if clear_summary and state.context_summary is not None:
+            state.context_summary.content = ""
+            state.context_summary.generated_turn = None
+
     prompts = agent_system_prompts(settings)
     system_prompt, user_prompt, budget, compaction = build_agent_context_window_prompts(
         model=settings.model_settings.model, token_limit=settings.token_limit, system_prompt=prompts["agent_system_prompt"],
-        task=state.active_task, file_contexts=state.file_contexts if state.file_contexts is not None else [],
+        task=state.active_task, file_contexts=file_contexts,
         turns=state.turns, active_context=state.active_context, pinned_paths=state.pinned_paths,
         pinned_turn_numbers=state.pinned_turn_numbers, file_expires_in_turns=state.file_expires_in_turns,
         file_context_ids=settings.file_context_ids if file_context_ids is None else file_context_ids,
@@ -3430,6 +3505,7 @@ def build_agent_controller_request(
         shell_networking=settings.shell_networking,
         tool_call_instructions=agent_controller_tool_call_instructions(settings),
         task_priority_system_prompt=prompts["task_priority_system_prompt"], summary_system_prompt=prompts["context_summary_system_prompt"],
+        prune_context=prune_context,
     )
     tools = [AGENT_CONTEXT_SUMMARY_TOOL_SCHEMA] if budget is not None else controller_tools
     return AgentControllerRequest(
@@ -3745,7 +3821,12 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 if arguments is None:
                     execution = AgentToolExecution(f"ERROR: {AGENT_LOAD_FILE_FROM_STORAGE_TOOL} tool received no paths.")
                 else:
-                    execution = run_agent_load_file_from_storage_tool(settings, arguments.get("paths"), estimate_context_tokens=estimate_loaded_context_tokens)
+                    execution = run_agent_load_file_from_storage_tool(
+                        settings, arguments.get("paths"), estimate_context_tokens=estimate_loaded_context_tokens,
+                        response_token_estimate=estimate_agent_response_tokens(
+                            settings.model_settings.model, turns, settings.token_limit
+                        ),
+                    )
             elif tool_call.tool in (
                 AGENT_LOAD_IMAGE_FROM_STORAGE_TOOL, AGENT_LOAD_AUDIO_FROM_STORAGE_TOOL,
             ):
@@ -3777,6 +3858,9 @@ def run_agent_controller(settings: AgentRunSettings, context_assist: AgentAssist
                 execution = load_agent_created_file_contexts(
                     settings, AgentToolExecution(patch_result.output, patch_result.revision_instruction),
                     patch_result.created_paths, estimate_context_tokens=estimate_loaded_context_tokens,
+                    response_token_estimate=estimate_agent_response_tokens(
+                        settings.model_settings.model, turns, settings.token_limit
+                    ),
                 )
             elif tool_call.tool == AGENT_SHELL_TOOL:
                 arguments = tool_call.arguments
