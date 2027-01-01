@@ -287,7 +287,8 @@ AGENT_REMOVE_FROM_CONTEXT_TOOL_CALL_SYSTEM_PROMPT = (
     "file context. File removal removes only the selected file context, "
     "never disk files.\n"
     "- Explicit removals also apply to pinned context. Reload a file with "
-    "`load_file_from_storage` if its contents are needed again."
+    "`load_file_from_storage` if its contents are needed again.\n"
+    "- Do not remove context that is necessary to active tasks.\n"
 )
 AGENT_SESSION_TOOL_CALL_SYSTEM_PROMPT = (
     "Session completion:\n"
